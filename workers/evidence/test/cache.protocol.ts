@@ -12,6 +12,12 @@ export const CacheFixtureCommandSchema = Schema.Union([
     cacheable: Schema.Boolean,
     validation: Schema.Literals(['string', 'reject']),
     observationFailure: Schema.optionalKey(Schema.Literal(true)),
+    loaderFailure: Schema.optionalKey(Schema.Literals(['sync', 'rejected'])),
+    nativeThenFailure: Schema.optionalKey(Schema.Literal(true)),
+  }),
+  Schema.Struct({
+    operation: Schema.Literal('native-completion'),
+    stage: Schema.Literals(['opaque', 'after-populate', 'after-cleanup', 'hit']),
   }),
   Schema.Struct({ operation: Schema.Literal('cleanup'), now: Schema.Finite }),
   Schema.Struct({
@@ -66,6 +72,17 @@ export const CacheFixtureCoalescedSchema = Schema.Struct({
 
 export type CacheFixtureCoalesced = typeof CacheFixtureCoalescedSchema.Type;
 
+export const CacheFixtureCompletionSchema = Schema.Struct({
+  events: Schema.Array(Schema.String),
+  result: Schema.Union([
+    Schema.Struct({ ok: Schema.Literal(true), value: Schema.String, sameReference: Schema.Boolean }),
+    Schema.Struct({ ok: Schema.Literal(false), originalErrorIdentity: Schema.Boolean }),
+  ]),
+  retry: Schema.optionalKey(Schema.String),
+});
+
+export type CacheFixtureCompletion = typeof CacheFixtureCompletionSchema.Type;
+
 export const isCacheFixtureCoalesced = Schema.is(CacheFixtureCoalescedSchema);
 
 export const CacheFixtureValueSchema = Schema.Union([
@@ -73,6 +90,7 @@ export const CacheFixtureValueSchema = Schema.Union([
   Schema.Struct({ initialized: Schema.Literal(true) }),
   Schema.Struct({ cleaned: Schema.Literal(true) }),
   CacheFixtureCoalescedSchema,
+  CacheFixtureCompletionSchema,
 ]);
 
 export type CacheFixtureValue = typeof CacheFixtureValueSchema.Type;

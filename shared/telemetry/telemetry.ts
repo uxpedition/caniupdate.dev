@@ -1,4 +1,5 @@
 import {
+  Array as Arr,
   Cause,
   Context,
   Duration,
@@ -7,10 +8,14 @@ import {
   Layer,
   Logger,
   ManagedRuntime,
+  Number as Num,
+  Predicate,
   References,
   Schema,
+  String as Str,
   Tracer,
 } from 'effect';
+import { flow } from 'effect/Function';
 import { FetchHttpClient, HttpBody } from 'effect/http';
 import { OtlpExporter, OtlpLogger, OtlpSerialization, OtlpTracer } from 'effect/observability';
 
@@ -56,24 +61,37 @@ const EXPORT_SHUTDOWN_TIMEOUT = Duration.millis(250);
 
 const DISPOSE_TIMEOUT = Duration.seconds(1);
 
+const isResourceEnvironment = Schema.is(Schema.Literals(['local', 'development', 'test', 'stage', 'production']));
+
+const isResourceVersionLength = Num.isLessThanOrEqualTo(64);
+
+const isResourceVersionPattern = Schema.is(
+  Schema.String.check(
+    Schema.isPattern(/^(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)(?:[-+][0-9A-Za-z.-]+)?$/),
+  ),
+);
+
+const normalizeEndpoint = flow(Str.trim, Str.replace(/\/+$/, ''));
+
+const isApprovedServiceName = Schema.is(TelemetryServiceNameSchema);
+
 const safeResourceOptions = (options: TelemetryRuntimeOptions): TelemetryResourceOptions => {
-  const environment = ['local', 'development', 'test', 'stage', 'production'].includes(options.environment ?? '')
-    ? options.environment
-    : undefined;
+  // Keep the live guard-then-value reads: accessors may change between checks.
+  const environment = isResourceEnvironment(options.environment ?? '') ? options.environment : undefined;
 
   const serviceVersion =
-    options.serviceVersion !== undefined &&
-    options.serviceVersion.length <= 64 &&
-    /^(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)(?:[-+][0-9A-Za-z.-]+)?$/.test(options.serviceVersion)
+    !Predicate.isUndefined(options.serviceVersion) &&
+    isResourceVersionLength(Str.length(options.serviceVersion)) &&
+    isResourceVersionPattern(options.serviceVersion)
       ? options.serviceVersion
       : undefined;
 
   const resource: TelemetryResourceOptions = { serviceName: options.serviceName };
 
   // Optional keys are omitted, not set to undefined: exactOptionalPropertyTypes and key-presence checks depend on it.
-  if (serviceVersion !== undefined) resource.serviceVersion = serviceVersion;
+  if (!Predicate.isUndefined(serviceVersion)) resource.serviceVersion = serviceVersion;
 
-  if (environment !== undefined) resource.attributes = { 'deployment.environment.name': environment };
+  if (!Predicate.isUndefined(environment)) resource.attributes = { 'deployment.environment.name': environment };
 
   return resource;
 };
@@ -86,8 +104,8 @@ const filterNativeLogger = (logger: Logger.Logger<unknown, void>): Logger.Logger
   Logger.make((options) => {
     const message = options.message;
 
-    if (Array.isArray(message)) {
-      if (message.length !== 1 || !isApprovedLogMessage(message[0])) return;
+    if (Arr.isArray(message)) {
+      if (!Num.Equivalence(Arr.length(message), 1) || !isApprovedLogMessage(message[0])) return;
     } else if (!isApprovedLogMessage(message)) {
       return;
     }
@@ -111,6 +129,7 @@ const sanitizeSpanLink = (link: Tracer.SpanLink): Tracer.SpanLink => ({
   attributes: sanitizeApplicationAnnotations(link.attributes),
 });
 
+// Native span accessors stay live; SDK methods must keep their original receiver.
 const protectNativeSpan = (span: Tracer.Span, sampled: boolean): Tracer.Span => ({
   _tag: span._tag,
   name: span.name,
@@ -137,11 +156,11 @@ const protectNativeSpan = (span: Tracer.Span, sampled: boolean): Tracer.Span => 
   attribute: (key, value) => {
     const safe = sanitizeApplicationField(key, value);
 
-    if (safe !== undefined) span.attribute(key, safe);
+    if (!Predicate.isUndefined(safe)) span.attribute(key, safe);
   },
   event: () => undefined,
   addLinks: (links) => {
-    if (links.length > 0) span.addLinks(links.map(sanitizeSpanLink));
+    if (Arr.isReadonlyArrayNonEmpty(links)) span.addLinks(Arr.map(links, sanitizeSpanLink));
   },
 });
 
@@ -150,7 +169,7 @@ const filterNativeTracer = (tracer: Tracer.Tracer): Tracer.Tracer =>
     context: tracer.context,
     span(options) {
       const approved = isApprovedSpanName(options.name);
-      const links = options.links.length === 0 ? options.links : options.links.map(sanitizeSpanLink);
+      const links = Arr.isReadonlyArrayEmpty(options.links) ? options.links : Arr.map(options.links, sanitizeSpanLink);
 
       const span = tracer.span(
         approved && links === options.links ? options : { ...options, links, sampled: approved && options.sampled },
@@ -160,9 +179,13 @@ const filterNativeTracer = (tracer: Tracer.Tracer): Tracer.Tracer =>
     },
   });
 
+const decodeTraces = decodeTelemetryPayload('traces');
+
+const decodeLogs = decodeTelemetryPayload('logs');
+
 const sanitizedSerializationLayer = Layer.succeed(OtlpSerialization.OtlpSerialization, {
-  traces: (data) => HttpBody.jsonUnsafe(decodeTelemetryPayload('traces')(sanitizeTelemetryTraces(data))),
-  logs: (data) => HttpBody.jsonUnsafe(decodeTelemetryPayload('logs')(sanitizeTelemetryLogs(data))),
+  traces: (data) => HttpBody.jsonUnsafe(decodeTraces(sanitizeTelemetryTraces(data))),
+  logs: (data) => HttpBody.jsonUnsafe(decodeLogs(sanitizeTelemetryLogs(data))),
   metrics: (data) => HttpBody.jsonUnsafe(data),
 });
 
@@ -195,10 +218,11 @@ const createTracerLayer = (endpoint: string, options: TelemetryRuntimeOptions, r
   ).pipe(Layer.provideMerge(OtlpExporter.layerFlusher));
 
 const createLayer = (options: TelemetryRuntimeOptions): Layer.Layer<TelemetryServices> => {
-  const endpoint = options.endpoint?.trim().replace(/\/+$/, '');
+  const endpointOption = options.endpoint;
+  const endpoint = Predicate.isNullish(endpointOption) ? undefined : normalizeEndpoint(endpointOption);
   const baseLayer = Layer.mergeAll(JsonConsoleLoggerLayer, OtlpExporter.layerFlusher);
 
-  if (endpoint === undefined || endpoint.length === 0 || !Schema.is(TelemetryServiceNameSchema)(options.serviceName)) {
+  if (Predicate.isUndefined(endpoint) || Str.isEmpty(endpoint) || !isApprovedServiceName(options.serviceName)) {
     return baseLayer;
   }
 
@@ -245,6 +269,7 @@ export const runWithTelemetry = async <A, E, R extends TelemetryServices>(
   options: TelemetryRuntimeOptions,
   waitUntil?: TelemetryWaitUntil,
 ): Promise<A> => {
+  // Native await/finally preserve Promise assimilation, startup fallback and disposal phases.
   let runtime = createTelemetryRuntime(options);
 
   try {

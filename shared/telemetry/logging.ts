@@ -1,4 +1,15 @@
-import { Context, Logger, Option, Predicate, References, Schema, Tracer } from 'effect';
+import {
+  Array as Arr,
+  Context,
+  Logger,
+  Number as Num,
+  Option,
+  Predicate,
+  References,
+  Schema,
+  String as Str,
+  Tracer,
+} from 'effect';
 
 import { TelemetryLogMessageSchema, TelemetrySpanNameSchema } from './telemetry.schema';
 import { sanitizeApplicationAnnotations, sanitizeApplicationField, telemetryDecimal } from './telemetryFields';
@@ -31,19 +42,21 @@ const isEvent = Schema.is(TelemetryLogMessageSchema);
 const isSpan = Schema.is(TelemetrySpanNameSchema);
 
 const safeJson = Logger.make<unknown, string | undefined>(({ message, date, fiber, logLevel }) => {
-  const event: unknown = Array.isArray(message) ? message[0] : message;
+  const event: unknown = Arr.isArray(message) ? message[0] : message;
 
   if (!isEvent(event)) return undefined;
   const annotations = telemetryLogAnnotations(fiber);
   const spans: Record<string, string> = {};
 
+  // Keep the SDK's live iterator and Date receiver calls; snapshotting changes reads and allocates a copy.
   for (const [name, started] of fiber.getRef(References.CurrentLogSpans)) {
-    if (isSpan(name)) spans[name] = telemetryDecimal(date.getTime() - started);
+    if (isSpan(name)) spans[name] = telemetryDecimal(Num.subtract(date.getTime(), started));
   }
 
+  // Native Date/JSON encoding preserves SDK getter order, toJSON behavior and synchronous throws.
   return JSON.stringify({
     message: event,
-    level: logLevel.toUpperCase(),
+    level: Str.toUpperCase(logLevel),
     timestamp: date.toISOString(),
     annotations,
     spans,
@@ -56,8 +69,8 @@ const consoleLogger = Logger.withLeveledConsole(safeJson);
 export const JsonConsoleLoggerLayer = Logger.layer([
   Logger.make((options) => {
     try {
-      if (Array.isArray(options.message) && options.message.length !== 1) return;
-      const event: unknown = Array.isArray(options.message) ? options.message[0] : options.message;
+      if (Arr.isArray(options.message) && !Num.Equivalence(options.message.length, 1)) return;
+      const event: unknown = Arr.isArray(options.message) ? options.message[0] : options.message;
 
       if (isEvent(event)) consoleLogger.log(options);
     } catch {

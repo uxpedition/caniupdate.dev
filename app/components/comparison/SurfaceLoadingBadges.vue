@@ -4,12 +4,17 @@ import { TooltipContent, TooltipPortal, TooltipProvider, TooltipRoot, TooltipTri
 import { computed, ref } from 'vue';
 
 import type { SurfaceBadge } from './packageSurfaceBadges';
+import { externalTypesBadge, nextOpenSurfaceBadge } from './surfacePresentation';
 
 const props = defineProps<{ badges: readonly SurfaceBadge[] }>();
 
 const open = ref<string | null>(null);
 
-const externalTypes = computed(() => props.badges.find((badge) => badge.href));
+const externalTypes = computed(() => externalTypesBadge(props.badges));
+
+function updateOpen(name: string, isOpen: boolean) {
+  open.value = nextOpenSurfaceBadge({ current: open.value, name, isOpen });
+}
 </script>
 
 <template>
@@ -22,13 +27,13 @@ const externalTypes = computed(() => props.badges.find((badge) => badge.href));
           :open="open === badge.name"
           disable-closing-trigger
           disable-hoverable-content
-          @update:open="open = $event ? badge.name : open === badge.name ? null : open"
+          @update:open="updateOpen(badge.name, $event)"
         >
           <TooltipTrigger
             type="button"
             :aria-label="`${badge.name}: ${badge.warning ? 'latest external @types release deprecated; check this version' : badge.confidence === 'strong' ? 'strong metadata evidence' : 'possible; check further'}`"
             class="inline-flex cursor-help items-center gap-1 rounded-xs border border-border px-1.5 py-0.5 text-[10px] leading-normal font-medium text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
-            @click="open = badge.name"
+            @click="updateOpen(badge.name, true)"
           >
             <TriangleAlert v-if="badge.warning" :size="12" aria-hidden="true" />
             <Check v-else-if="badge.confidence === 'strong'" :size="12" aria-hidden="true" />

@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { ChevronRight } from '@lucide/vue';
+import { Array as EffectArray, Number as Num } from 'effect';
 
 import RowHelp from '~/components/comparison/RowHelp.vue';
 
@@ -44,7 +45,7 @@ defineProps<{ versions: readonly SurfaceVersion[] }>();
                 <dt class="flex items-start justify-between text-muted-foreground">
                   <span>{{ field.name }}</span>
                   <RowHelp
-                    v-if="fieldIndex === 0"
+                    v-if="Num.Equivalence(fieldIndex, 0)"
                     :label="`JavaScript in ${version.version}`"
                     :explanation="version.moduleDescription"
                   />
@@ -76,7 +77,7 @@ defineProps<{ versions: readonly SurfaceVersion[] }>();
               class="max-h-64 space-y-2 overflow-auto focus-visible:outline-2 focus-visible:outline-ring"
             >
               <li v-for="(branch, branchIndex) in version.types" :key="branchIndex">
-                <p class="text-muted-foreground">{{ branch.conditions.join(' → ') }}</p>
+                <p class="text-muted-foreground">{{ EffectArray.join(branch.conditions, ' → ') }}</p>
                 <code>{{ branch.target ?? 'Blocked (null)' }}</code>
               </li>
             </ul>
@@ -105,7 +106,7 @@ defineProps<{ versions: readonly SurfaceVersion[] }>();
                   </p>
                   <ol class="mt-1 text-muted-foreground">
                     <li v-for="(target, targetIndex) in mapping.targets" :key="targetIndex">
-                      <span>{{ targetIndex + 1 }}. </span><code>{{ target }}</code>
+                      <span>{{ Num.increment(targetIndex) }}. </span><code>{{ target }}</code>
                     </li>
                   </ol>
                   <p v-if="!mapping.targets.length" class="text-muted-foreground">No recognized target paths.</p>

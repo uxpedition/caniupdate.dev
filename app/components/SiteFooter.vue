@@ -1,28 +1,14 @@
 <script setup lang="ts">
 import { useAppConfig, useRuntimeConfig } from '#imports';
-import { isStableReleaseVersion } from '#shared/site/releaseIdentity';
-import { PRODUCTION_SITE_ORIGIN } from '#shared/site/siteUrl';
+import { footerIdentity } from '~/utils/sitePresentation';
+
+// Nuxt config hooks require the active setup context; the identity is a plain projection, not another state owner.
 
 const { buildIdentity } = useAppConfig();
 
 const runtimeConfig = useRuntimeConfig();
 
-const productionRuntime = runtimeConfig.public.siteUrl === PRODUCTION_SITE_ORIGIN;
-
-const stageRuntime = runtimeConfig.public.siteUrl === 'https://stage.caniupdate.dev';
-
-const releaseVersion = runtimeConfig.public.releaseVersion;
-
-const productionVersion = productionRuntime && isStableReleaseVersion(releaseVersion) ? `v${releaseVersion}` : null;
-
-const commit =
-  buildIdentity.commitSha === null
-    ? null
-    : {
-        sha: buildIdentity.commitSha,
-        shortSha: buildIdentity.commitSha.slice(0, 7),
-        url: `${buildIdentity.repositoryUrl}/-/commit/${buildIdentity.commitSha}`,
-      };
+const identity = footerIdentity(runtimeConfig.public.siteUrl, runtimeConfig.public.releaseVersion, buildIdentity);
 </script>
 
 <template>
@@ -35,16 +21,14 @@ const commit =
         class="font-mono text-[10px] font-semibold tracking-[-0.04em] text-foreground hover:underline hover:underline-offset-4 focus-visible:outline-2 focus-visible:outline-offset-[5px] focus-visible:outline-ring"
         >can i update<span class="text-change" aria-hidden="true">?</span></NuxtLink
       >
-      <span v-if="commit && (!productionRuntime || productionVersion)">
-        <span :class="{ 'font-mono': productionRuntime }">{{
-          productionVersion ?? (stageRuntime ? 'stage' : 'dev')
-        }}</span>
+      <span v-if="identity.visible">
+        <span :class="{ 'font-mono': identity.productionRuntime }">{{ identity.version }}</span>
         -
         <a
-          :href="commit.url"
-          :aria-label="`View ${productionRuntime ? 'release' : stageRuntime ? 'stage' : 'dev'} commit ${commit.sha}`"
+          :href="identity.commit?.url"
+          :aria-label="identity.commit?.label"
           class="font-mono underline-offset-4 hover:underline focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-ring"
-          >{{ commit.shortSha }}</a
+          >{{ identity.commit?.shortSha }}</a
         >
       </span>
       <nav

@@ -1,22 +1,21 @@
-import { Array, Iterable, Option, Schema } from 'effect';
+import { Predicate, Schema } from 'effect';
 
 import { PackageNameSchema } from '../package/package.defs';
 
 const BoundedText = Schema.String.check(Schema.isMaxLength(4096));
 
+const isSourcePathText = Predicate.not(Schema.is(Schema.String.check(Schema.isPattern(/[\u0000-\u001f\u007f\\]/))));
+
+// Match forbidden whole segments without materializing a split array; no flags retain search state.
+const hasSourcePathSegments = Predicate.not(
+  Schema.is(Schema.String.check(Schema.isPattern(/(?:^|\/)\.{0,2}(?:\/|$)/))),
+);
+
 const SourcePath = Schema.String.check(
   Schema.isMaxLength(4096),
-  Schema.makeFilter(
-    (path: string) =>
-      Option.isNone(
-        Iterable.findFirst(path, (character) => {
-          const code = character.charCodeAt(0);
-
-          return code <= 0x1f || code === 0x7f || character === '\\';
-        }),
-      ) && Array.every(path.split('/'), (part) => part !== '' && part !== '.' && part !== '..'),
-    { expected: 'a package-relative source path' },
-  ),
+  Schema.makeFilter(Predicate.and(isSourcePathText, hasSourcePathSegments), {
+    expected: 'a package-relative source path',
+  }),
 );
 
 const Line = Schema.Int.check(Schema.isGreaterThanOrEqualTo(1));

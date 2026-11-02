@@ -1,4 +1,4 @@
-import { Schema } from 'effect';
+import { Array, flow, Match, Number as Num, Option, Predicate, Schema, String as Str } from 'effect';
 
 type PrereleaseIdentifier = number | string;
 
@@ -12,111 +12,118 @@ type ParsedSemver = {
 const SEMVER_PATTERN =
   /^v?(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/;
 
+const NUMERIC_IDENTIFIER_PATTERN = /^\d+$/;
+
+const splitPrerelease = Str.split('.');
+
+const isNumericText = Schema.is(Schema.String.check(Schema.isPattern(NUMERIC_IDENTIFIER_PATTERN)));
+
+const parsePrereleaseIdentifier = (identifier: string): PrereleaseIdentifier =>
+  isNumericText(identifier) ? Num.Number(identifier) : identifier;
+
+const numericLocaleOptions: Intl.CollatorOptions = { numeric: true };
+
+const isAtLeastZero = Num.isGreaterThanOrEqualTo(0);
+
 /** Full version inputs can be queried directly; tags and v-prefixed inputs need registry resolution. */
-export const isExactSemver = (value: string): boolean => !value.startsWith('v') && SEMVER_PATTERN.test(value);
+export const isExactSemver = Predicate.and(
+  Predicate.not(Str.startsWith('v')),
+  Schema.is(Schema.String.check(Schema.isPattern(SEMVER_PATTERN))),
+);
 
-const parseSemver = (value: string): ParsedSemver | null => {
-  const match = value.trim().match(SEMVER_PATTERN);
-
-  if (match === null) {
-    return null;
-  }
-
+const parseMatchedSemver = (match: RegExpMatchArray): ParsedSemver | null => {
   const [, major, minor, patch, prerelease] = match;
 
-  if (major === undefined || minor === undefined || patch === undefined) {
-    return null;
-  }
+  if (Predicate.isUndefined(major) || Predicate.isUndefined(minor) || Predicate.isUndefined(patch)) return null;
 
   return {
-    major: Number(major),
-    minor: Number(minor),
-    patch: Number(patch),
-    prerelease:
-      prerelease === undefined
-        ? []
-        : prerelease.split('.').map((identifier) => (/^\d+$/.test(identifier) ? Number(identifier) : identifier)),
+    major: Num.Number(major),
+    minor: Num.Number(minor),
+    patch: Num.Number(patch),
+    prerelease: Predicate.isUndefined(prerelease)
+      ? []
+      : Array.map(splitPrerelease(prerelease), parsePrereleaseIdentifier),
   };
 };
 
+const parseSemver = flow(
+  Str.trim,
+  Str.match(SEMVER_PATTERN),
+  Option.match({ onNone: () => null, onSome: parseMatchedSemver }),
+);
+
 const isNumericIdentifier = Schema.is(Schema.Number);
 
-const comparePrereleaseIdentifiers = (left: PrereleaseIdentifier, right: PrereleaseIdentifier): number => {
-  if (isNumericIdentifier(left) && isNumericIdentifier(right)) return left - right;
+const comparePrereleaseIdentifiers = Match.fn((left: PrereleaseIdentifier, _right: PrereleaseIdentifier) => left).pipe(
+  Match.when(isNumericIdentifier, (numericLeft, _left, right) =>
+    isNumericIdentifier(right) ? Num.subtract(numericLeft, right) : -1,
+  ),
+  Match.orElse((textLeft, _left, right) => {
+    if (isNumericIdentifier(right)) return 1;
 
-  if (isNumericIdentifier(left)) return -1;
-
-  if (isNumericIdentifier(right)) return 1;
-
-  return left < right ? -1 : left > right ? 1 : 0;
-};
+    return Str.Order(textLeft, right);
+  }),
+);
 
 const comparePrerelease = (left: readonly PrereleaseIdentifier[], right: readonly PrereleaseIdentifier[]): number => {
-  if (left.length === 0 || right.length === 0) {
-    return left.length === right.length ? 0 : left.length === 0 ? 1 : -1;
+  if (Num.Equivalence(left.length, 0) || Num.Equivalence(right.length, 0)) {
+    return Num.Equivalence(left.length, right.length) ? 0 : Num.Equivalence(left.length, 0) ? 1 : -1;
   }
 
-  const sharedLength = Math.min(left.length, right.length);
-
-  for (let index = 0; index < sharedLength; index += 1) {
-    const leftIdentifier = left[index];
+  return Array.findFirst(left, (leftIdentifier, index) => {
     const rightIdentifier = right[index];
 
-    if (leftIdentifier === undefined || rightIdentifier === undefined) {
-      return left.length - right.length;
-    }
+    const comparison =
+      Predicate.isUndefined(leftIdentifier) || Predicate.isUndefined(rightIdentifier)
+        ? Num.subtract(left.length, right.length)
+        : comparePrereleaseIdentifiers(leftIdentifier, rightIdentifier);
 
-    const comparison = comparePrereleaseIdentifiers(leftIdentifier, rightIdentifier);
-
-    if (comparison !== 0) {
-      return comparison;
-    }
-  }
-
-  return left.length - right.length;
+    return Num.Equivalence(comparison, 0) ? Option.none() : Option.some(comparison);
+  }).pipe(Option.getOrElse(() => Num.subtract(left.length, right.length)));
 };
 
-const compareParsedSemver = (left: ParsedSemver, right: ParsedSemver): number => {
-  if (left.major !== right.major) {
-    return left.major - right.major;
-  }
-
-  if (left.minor !== right.minor) {
-    return left.minor - right.minor;
-  }
-
-  if (left.patch !== right.patch) {
-    return left.patch - right.patch;
-  }
-
-  return comparePrerelease(left.prerelease, right.prerelease);
-};
+const compareParsedSemver = Match.fn((left: ParsedSemver, right: ParsedSemver) =>
+  !Num.Equivalence(left.major, right.major)
+    ? 'major'
+    : !Num.Equivalence(left.minor, right.minor)
+      ? 'minor'
+      : !Num.Equivalence(left.patch, right.patch)
+        ? 'patch'
+        : 'prerelease',
+).pipe(
+  Match.when('major', (_field, left, right) => Num.subtract(left.major, right.major)),
+  Match.when('minor', (_field, left, right) => Num.subtract(left.minor, right.minor)),
+  Match.when('patch', (_field, left, right) => Num.subtract(left.patch, right.patch)),
+  Match.orElse((_field, left, right) => comparePrerelease(left.prerelease, right.prerelease)),
+);
 
 export const compareSemver = (left: string, right: string): number => {
   const leftVersion = parseSemver(left);
   const rightVersion = parseSemver(right);
 
-  if (leftVersion === null || rightVersion === null) {
-    return left.localeCompare(right, undefined, { numeric: true });
+  if (Predicate.isNull(leftVersion) || Predicate.isNull(rightVersion)) {
+    // Native ICU numeric collation is not Effect's UTF-16 string order.
+    return left.localeCompare(right, undefined, numericLocaleOptions);
   }
 
   return compareParsedSemver(leftVersion, rightVersion);
 };
 
 export const sortSemverDescendingInPlace = (versions: string[]): void => {
-  const parsedVersions = versions.map((version) => ({ version, parsed: parseSemver(version) }));
+  const parsedVersions = Array.map(versions, (version) => ({ version, parsed: parseSemver(version) }));
 
+  // The records are privately owned; Effect Array.sort would copy them before sorting.
   parsedVersions.sort((left, right) => {
-    if (left.parsed === null || right.parsed === null) {
-      return right.version.localeCompare(left.version, undefined, { numeric: true });
+    if (Predicate.isNull(left.parsed) || Predicate.isNull(right.parsed)) {
+      return right.version.localeCompare(left.version, undefined, numericLocaleOptions);
     }
 
     return compareParsedSemver(right.parsed, left.parsed);
   });
 
-  for (const [index, entry] of parsedVersions.entries()) {
+  Array.forEach(parsedVersions, (entry, index) => {
     versions[index] = entry.version;
-  }
+  });
 };
 
 export const createSemverAtLeastPredicate = (minimum: string): ((candidate: string) => boolean) => {
@@ -125,10 +132,10 @@ export const createSemverAtLeastPredicate = (minimum: string): ((candidate: stri
   return (candidate: string): boolean => {
     const parsedCandidate = parseSemver(candidate);
 
-    if (parsedCandidate === null || parsedMinimum === null) {
-      return compareSemver(candidate, minimum) >= 0;
+    if (Predicate.isNull(parsedCandidate) || Predicate.isNull(parsedMinimum)) {
+      return isAtLeastZero(compareSemver(candidate, minimum));
     }
 
-    return compareParsedSemver(parsedCandidate, parsedMinimum) >= 0;
+    return isAtLeastZero(compareParsedSemver(parsedCandidate, parsedMinimum));
   };
 };

@@ -11,12 +11,27 @@ import type {
   ExceptionEventExtended,
   ExceptionStackFrame,
   Faro,
+  PushErrorOptions,
+  Stacktrace,
   TransportItem,
 } from '@grafana/faro-web-sdk';
-import { Effect, Schema } from 'effect';
+import {
+  Array as Arr,
+  Boolean as Bool,
+  Effect,
+  Iterable,
+  Match,
+  Option,
+  Predicate,
+  Schema,
+  String as Str,
+} from 'effect';
+import { constFalse, constNull, constTrue, constUndefined, constVoid } from 'effect/Function';
 
 import type { TelemetryRuntime } from '#shared/telemetry/telemetry';
-import { isErrorAttributeKey, sanitizeErrorAttribute, sanitizeErrorFrame } from '#shared/telemetry/telemetryError';
+import { sanitizeErrorAttribute } from '#shared/telemetry/telemetryError';
+
+import { addErrorAttribute, safeExceptionEvent, safeStackFrames, stackLocations } from './faroErrorProjection';
 
 export type FaroErrorOptions = { readonly source?: string; readonly fatal?: boolean };
 
@@ -52,6 +67,7 @@ type HotData = { 'can-i-update-faro-errors'?: FaroState };
 
 type HotModule = { readonly data: HotData; dispose(callback: (data: HotData) => void): void };
 
+// Native weak identity is required: strong Effect collections would retain original private Errors.
 const createState = (): FaroState => ({
   active: false,
   errorSources: new WeakMap(),
@@ -63,129 +79,116 @@ const createState = (): FaroState => ({
   queue: [],
 });
 
+// Vite owns replacement/disposal; reuse the SDK, handle and weak identities across HMR.
 const hot: HotModule | undefined = import.meta.hot;
 
 const savedState: FaroState | undefined = hot?.data[STATE_KEY];
 
-const state = savedState ?? createState();
+const state = Option.getOrElse(Option.fromNullishOr(savedState), createState);
 
 hot?.dispose((data) => {
   data[STATE_KEY] = state;
 });
 
-const addErrorAttribute = (attributes: Record<string, string>, key: string, value: string | undefined): void => {
-  if (value === undefined || !isErrorAttributeKey(key)) return;
-  const sanitized = sanitizeErrorAttribute(key, value);
-
-  if (sanitized !== undefined && sanitized.length > 0) attributes[key] = sanitized;
-};
-
 /** Exception payloads are the only API events carrying a string `value`; the transport decides by item type. */
 const isExceptionEvent = (payload: APIEvent): payload is ExceptionEventExtended =>
   'value' in payload && isScalarString(payload.value);
 
-const safeStackFrames = (frames: ReadonlyArray<ExceptionStackFrame> | undefined): ExceptionStackFrame[] => {
-  if (frames === undefined) return [];
-  const safe: ExceptionStackFrame[] = [];
+const logEventType = Match.fn((event: ExceptionEvent) => isScalarString(event.type)).pipe(
+  Match.when(true, (_scalar, event) => event.type),
+  Match.orElse(constUndefined),
+);
 
-  for (const frame of frames.slice(0, 20)) {
-    if (!isScalarString(frame.filename) || frame.lineno === undefined || frame.colno === undefined) continue;
-    const location = sanitizeErrorFrame(frame.filename, frame.lineno, frame.colno);
+const nonEmptyFrames = Option.liftPredicate(Arr.isReadonlyArrayNonEmpty<ExceptionStackFrame>);
 
-    if (location === undefined) continue;
-    const columnSeparator = location.lastIndexOf(':');
-    const lineSeparator = location.lastIndexOf(':', columnSeparator - 1);
-
-    if (columnSeparator < 0 || lineSeparator < 0) continue;
-    safe.push({
-      filename: location.slice(0, lineSeparator),
-      lineno: Number(location.slice(lineSeparator + 1, columnSeparator)),
-      colno: Number(location.slice(columnSeparator + 1)),
-      function: '',
-    });
-  }
-
-  return safe;
-};
-
-const safeExceptionEvent = (event: ExceptionEventExtended): ExceptionEvent => {
-  const type = sanitizeErrorAttribute('exception.type', isScalarString(event.type) ? event.type : 'Error') ?? 'Error';
-
-  const stackFrames = safeStackFrames(event.stacktrace?.frames);
-
-  const stack =
-    stackFrames.length === 0
-      ? undefined
-      : sanitizeErrorAttribute(
-          'exception.stacktrace',
-          stackFrames.map(({ filename, lineno, colno }) => `${filename}:${lineno}:${colno}`).join('\n'),
-        );
-
-  const retainedFrames =
-    stack === undefined
-      ? []
-      : safeStackFrames(
-          stack.split('\n').map((frame) => {
-            const columnSeparator = frame.lastIndexOf(':');
-            const lineSeparator = frame.lastIndexOf(':', columnSeparator - 1);
-
-            return {
-              filename: frame.slice(0, lineSeparator),
-              lineno: Number(frame.slice(lineSeparator + 1, columnSeparator)),
-              colno: Number(frame.slice(columnSeparator + 1)),
-              function: '',
-            };
-          }),
-        );
-
-  // Faro routes exception items by a string `value`; it stays empty so exception prose never leaves the browser.
-  const safeEvent = {
-    timestamp: isScalarString(event.timestamp) ? event.timestamp : '',
-    type,
-    value: '',
-  };
-
-  return retainedFrames.length === 0 ? safeEvent : { ...safeEvent, stacktrace: { frames: retainedFrames } };
-};
+const addStackAttribute = Match.fn((event: ExceptionEvent, _attributes: Record<string, string>) => event).pipe(
+  Match.when(
+    (event): event is ExceptionEvent & { stacktrace: Stacktrace } => event.stacktrace !== undefined,
+    (event, _event, attributes) => {
+      Option.gen(function* () {
+        const frames = yield* nonEmptyFrames(safeStackFrames(event.stacktrace.frames));
+        addErrorAttribute(attributes, 'exception.stacktrace', stackLocations(frames));
+      });
+    },
+  ),
+  Match.orElse(constVoid),
+);
 
 const toSafeLog = (event: ExceptionEvent, current: FaroState): SafeErrorLog => {
   const attributes: Record<string, string> = {};
-  addErrorAttribute(attributes, 'exception.type', isScalarString(event.type) ? event.type : undefined);
-
-  if (event.stacktrace !== undefined) {
-    const frames = safeStackFrames(event.stacktrace.frames);
-
-    if (frames.length > 0) {
-      addErrorAttribute(
-        attributes,
-        'exception.stacktrace',
-        frames.map(({ filename, lineno, colno }) => `${filename}:${lineno}:${colno}`).join('\n'),
-      );
-    }
-  }
-
+  addErrorAttribute(attributes, 'exception.type', logEventType(event));
+  addStackAttribute(event, attributes);
   addErrorAttribute(attributes, 'error.source', current.eventSources.get(event));
 
   return { attributes };
 };
 
-const dispatch = (current: FaroState, log: SafeErrorLog): void => {
-  if (!current.active) return;
+const evictOverflow = Match.fn((current: FaroState) => current.queue.length).pipe(
+  Match.when(QUEUE_LIMIT, (_length, current) => {
+    current.queue.shift();
+  }),
+  Match.orElse(constVoid),
+);
 
-  if (current.runtime === undefined) {
-    if (current.queue.length === QUEUE_LIMIT) current.queue.shift();
+const dispatchActive = Match.fn((current: FaroState, _log: SafeErrorLog) => current).pipe(
+  Match.when(
+    (current): current is FaroState & { runtime: TelemetryRuntime } => current.runtime !== undefined,
+    (current, _current, log) => {
+      try {
+        current.runtime.runFork(Effect.logError('runtime.error').pipe(Effect.annotateLogs(log.attributes)));
+      } catch {
+        // A disposed diagnostic runtime must not recurse into error capture.
+      }
+    },
+  ),
+  Match.orElse((current, _current, log) => {
+    // Faro's synchronous transport owns this in-place FIFO; do not add a second runtime or copy its entries.
+    evictOverflow(current);
     current.queue.push(log);
+  }),
+);
 
-    return;
-  }
+const dispatch = Match.fn((current: FaroState, _log: SafeErrorLog) => Bool.not(current.active)).pipe(
+  Match.when(true, constVoid),
+  Match.orElse((_inactive, current, log) => dispatchActive(current, log)),
+);
 
-  try {
-    current.runtime.runFork(Effect.logError('runtime.error').pipe(Effect.annotateLogs(log.attributes)));
-  } catch {
-    // A disposed or unavailable diagnostic runtime must not recurse into error capture.
-  }
-};
+const transportItems = Match.type<TransportItem | TransportItem[]>().pipe(
+  Match.when(
+    (items: TransportItem | TransportItem[]): items is TransportItem[] => Arr.isArray(items),
+    (items) => items,
+  ),
+  Match.orElse((item) => Arr.of(item)),
+);
 
+const isTransportException = (item: TransportItem): item is TransportItem<ExceptionEventExtended> =>
+  item.type === TransportItemType.EXCEPTION && isExceptionEvent(item.payload);
+
+const sendTransportItem = Match.fn((item: TransportItem, _current: FaroState) => item).pipe(
+  Match.when(isTransportException, (item, _item, current) => {
+    try {
+      dispatch(current, toSafeLog(item.payload, current));
+    } catch {
+      // Malformed Faro events are diagnostic-only and are discarded locally.
+    }
+  }),
+  Match.orElse(constVoid),
+);
+
+const sendTransport = Match.fn((current: FaroState, _items: TransportItem | TransportItem[]) =>
+  Bool.not(current.active),
+).pipe(
+  Match.when(true, constVoid),
+  Match.orElse((_inactive, current, items) => {
+    try {
+      Iterable.forEach(transportItems(items), (item) => sendTransportItem(item, current));
+    } catch {
+      // Preserve the SDK's outer iterator/admission failure phase.
+    }
+  }),
+);
+
+// The SDK callback stays synchronous, with separate outer iterator/guard and per-item catch phases.
 class FaroErrorTransport extends BaseTransport {
   readonly name = 'can-i-update:faro-errors';
   readonly version = '1';
@@ -195,102 +198,181 @@ class FaroErrorTransport extends BaseTransport {
   }
 
   send(items: TransportItem | TransportItem[]): void {
-    if (!this.current.active) return;
-
-    try {
-      for (const item of Array.isArray(items) ? items : [items]) {
-        if (item.type !== TransportItemType.EXCEPTION || !isExceptionEvent(item.payload)) continue;
-
-        try {
-          dispatch(this.current, toSafeLog(item.payload, this.current));
-        } catch {
-          // Malformed Faro events are diagnostic-only and are discarded locally.
-        }
-      }
-    } catch {
-      // The transport is synchronous and never reports its own failures through Faro.
-    }
+    sendTransport(this.current, items);
   }
 }
 
-const retainedRejectionEvent = (event: ExceptionEventExtended): TransportItem | null => {
-  // Faro's rejection instrumentation labels primitive promise rejections; Error rejections keep their exception name.
-  const prose =
-    isScalarString(event.value) && event.value.startsWith('Non-Error promise rejection captured with value:')
-      ? event.value
-      : undefined;
+const isPrimitiveRejection = Str.startsWith('Non-Error promise rejection captured with value:');
 
-  if (prose === undefined) return null;
-  const safeEvent = safeExceptionEvent(event);
-  state.eventSources.set(safeEvent, 'browser.rejection');
+const primitiveRejection = Predicate.and(
+  (event: ExceptionEventExtended) => isScalarString(event.value),
+  (event: ExceptionEventExtended) => isPrimitiveRejection(event.value),
+);
 
-  return { type: TransportItemType.EXCEPTION, payload: safeEvent, meta: {} };
-};
+const rejectionProse = Match.fn(primitiveRejection).pipe(
+  Match.when(true, (_primitive, event) => event.value),
+  Match.orElse(constUndefined),
+);
 
-const exceptionSource = (originalError: Error | undefined): string | undefined => {
-  if (originalError === undefined) return 'browser';
+// Faro labels primitive rejections; Error rejections retain their exception name.
+const retainedRejectionEvent = Match.fn(rejectionProse).pipe(
+  Match.when(undefined, constNull),
+  Match.orElse((_prose, event): TransportItem => {
+    const safeEvent = safeExceptionEvent(event);
+    state.eventSources.set(safeEvent, 'browser.rejection');
 
-  if (state.errorSources.has(originalError)) return state.errorSources.get(originalError);
+    return { type: TransportItemType.EXCEPTION, payload: safeEvent, meta: {} };
+  }),
+);
 
-  return 'browser';
-};
+const browserSource = () => 'browser';
 
-const retainedExceptionEvent = (event: ExceptionEventExtended): TransportItem | null => {
-  const originalError = event.originalError instanceof Error ? event.originalError : undefined;
+const knownExceptionSource = Match.fn((error: Error) => state.errorSources.has(error)).pipe(
+  Match.when(true, (_known, error) => state.errorSources.get(error)),
+  Match.orElse(browserSource),
+);
 
-  if (originalError !== undefined && state.errors.has(originalError)) return null;
-  const rawSource = exceptionSource(originalError);
-  const safeSource = rawSource === undefined ? undefined : sanitizeErrorAttribute('error.source', rawSource);
-  const safeEvent = safeExceptionEvent(event);
+const exceptionSource = Match.type<Error | undefined>().pipe(
+  Match.when(undefined, browserSource),
+  Match.orElse(knownExceptionSource),
+);
 
-  if (safeSource !== undefined) state.eventSources.set(safeEvent, safeSource);
+const sanitizeSource = Option.flatMap((source: string) =>
+  Option.fromUndefinedOr(sanitizeErrorAttribute('error.source', source)),
+);
 
-  if (originalError !== undefined) state.errors.add(originalError);
+// SDK originals retain native instanceof and conditional second-getter semantics.
+const originalSdkError = Match.fn((event: ExceptionEventExtended) => event.originalError instanceof Error).pipe(
+  Match.when(true, (_native, event) => event.originalError),
+  Match.orElse(constUndefined),
+);
 
-  return { type: TransportItemType.EXCEPTION, payload: safeEvent, meta: {} };
-};
+const seenError = (error: Error): boolean => state.errors.has(error);
+
+const capturedOriginal = Option.exists<Error>(seenError);
+
+const rememberError = Option.map((error: Error) => {
+  state.errors.add(error);
+});
+
+const rememberSource = Match.fn((_event: ExceptionEvent, source: string | undefined) => source).pipe(
+  Match.when(undefined, constVoid),
+  Match.orElse((source, event) => {
+    state.eventSources.set(event, source);
+  }),
+);
+
+const retainedExceptionEvent = Match.fn(originalSdkError).pipe(
+  Match.when((original) => capturedOriginal(Option.fromUndefinedOr(original)), constNull),
+  Match.orElse((original, event): TransportItem => {
+    const rawSource = exceptionSource(original);
+    const safeSource = Option.getOrUndefined(sanitizeSource(Option.fromUndefinedOr(rawSource)));
+    const safeEvent = safeExceptionEvent(event);
+    rememberSource(safeEvent, safeSource);
+    rememberError(Option.fromUndefinedOr(original));
+
+    return { type: TransportItemType.EXCEPTION, payload: safeEvent, meta: {} };
+  }),
+);
+
+const retainException = Match.type<string>().pipe(
+  Match.when('UnhandledRejection', () => retainedRejectionEvent),
+  Match.orElse(() => retainedExceptionEvent),
+);
+
+const activeException = (item: TransportItem): item is TransportItem<ExceptionEventExtended> =>
+  state.active && isExceptionEvent(item.payload);
+
+const retainItem = Match.type<TransportItem>().pipe(
+  Match.when(activeException, (item) => retainException(item.payload.type)(item.payload)),
+  Match.orElse(constNull),
+);
 
 const beforeSend = (item: TransportItem): TransportItem | null => {
   try {
-    if (!state.active || !isExceptionEvent(item.payload)) return null;
-
-    return item.payload.type === 'UnhandledRejection'
-      ? retainedRejectionEvent(item.payload)
-      : retainedExceptionEvent(item.payload);
+    return retainItem(item);
   } catch {
     return null;
   }
 };
 
-const makeHandle = (): FaroErrorsAdapter => ({
-  attachRuntime(runtime) {
-    if (!state.active) return;
+const flushQueuedLog = (log: SafeErrorLog): void => dispatch(state, log);
+
+const attachRuntime = Match.fn((_runtime: TelemetryRuntime) => Bool.not(state.active)).pipe(
+  Match.when(true, constVoid),
+  Match.orElse((_inactive, runtime) => {
     state.runtime = runtime;
-    const queued = state.queue.splice(0);
+    // Detach before delivery; each synchronous dispatch reads the live active/runtime state again.
+    Iterable.forEach(state.queue.splice(0), flushQueuedLog);
+  }),
+);
 
-    for (const log of queued) dispatch(state, log);
-  },
-  captureError(error, options = {}) {
-    if (!state.active || !(error instanceof Error) || state.faro === undefined) return false;
+const captureSource = Match.type<FaroErrorOptions>().pipe(
+  Match.when(
+    (options): options is FaroErrorOptions & { source: string } => options.source !== undefined,
+    (options) => sanitizeErrorAttribute('error.source', options.source),
+  ),
+  Match.orElse(constUndefined),
+);
 
-    if (state.errors.has(error)) return true;
-    const source = options.source === undefined ? undefined : sanitizeErrorAttribute('error.source', options.source);
-    state.errorSources.set(error, source);
+const withFatal = Match.fn((pushOptions: PushErrorOptions, options: FaroErrorOptions) => options).pipe(
+  Match.when(
+    (options): options is FaroErrorOptions & { fatal: boolean } => options.fatal !== undefined,
+    (options, pushOptions) => ({ ...pushOptions, fatal: options.fatal }),
+  ),
+  Match.orElse((_options, pushOptions) => pushOptions),
+);
+
+type InitializedFaroState = FaroState & { faro: Faro };
+
+const captureOnce = Match.fn((current: InitializedFaroState, error: Error, _options: FaroErrorOptions) =>
+  current.errors.has(error),
+).pipe(
+  Match.when(true, constTrue),
+  Match.orElse((_seen, current, error, options) => {
+    const source = captureSource(options);
+    current.errorSources.set(error, source);
 
     try {
       const pushOptions = { originalError: error, skipDedupe: true };
-
-      state.faro.api.pushError(
-        error,
-        options.fatal === undefined ? pushOptions : { ...pushOptions, fatal: options.fatal },
-      );
+      // Keep callee/receiver lookup before the fatal option's conditional getters.
+      current.faro.api.pushError(error, withFatal(pushOptions, options));
 
       return true;
     } catch {
       // Application errors remain application errors if Faro rejects an adapter event.
       return false;
     }
-  },
+  }),
+);
+
+// Native instanceof is Faro's Error identity contract, not duck-typed validation.
+const activeError = Option.liftPredicate(
+  Predicate.and(
+    (_error: Error) => state.active,
+    (error: Error) => error instanceof Error,
+  ),
+);
+
+const initializedFaro = Option.liftPredicate(
+  (current: FaroState): current is InitializedFaroState => current.faro !== undefined,
+);
+
+const captureError = (error: Error, options: FaroErrorOptions = {}): boolean =>
+  Option.getOrElse(
+    Option.gen(function* () {
+      yield* activeError(error);
+      const current = yield* initializedFaro(state);
+
+      return captureOnce(current, error, options);
+    }),
+    constFalse,
+  );
+
+// SDK/Vite retain this single mutable state. Stop is only ordered native release, with no new lifecycle policy.
+const makeHandle = (): FaroErrorsAdapter => ({
+  attachRuntime,
+  captureError,
   stop() {
     state.active = false;
     state.runtime = undefined;
@@ -299,13 +381,7 @@ const makeHandle = (): FaroErrorsAdapter => ({
   },
 });
 
-export const initializeFaroErrors = (): FaroErrorsAdapter => {
-  if (state.handle !== undefined) {
-    state.active = true;
-
-    return state.handle;
-  }
-
+const createHandle = (): FaroErrorsAdapter => {
   state.active = true;
   const transport = new FaroErrorTransport(state);
 
@@ -331,3 +407,17 @@ export const initializeFaroErrors = (): FaroErrorsAdapter => {
 
   return state.handle;
 };
+
+const handleForState = Match.type<FaroState>().pipe(
+  Match.when(
+    (current): current is FaroState & { handle: FaroErrorsAdapter } => current.handle !== undefined,
+    (current) => {
+      current.active = true;
+
+      return current.handle;
+    },
+  ),
+  Match.orElse(createHandle),
+);
+
+export const initializeFaroErrors = (): FaroErrorsAdapter => handleForState(state);

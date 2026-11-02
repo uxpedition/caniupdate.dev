@@ -1,3 +1,5 @@
+import { Array as Arr, Boolean as Bool, MutableHashMap, Predicate, Schema, String as Str } from 'effect';
+
 import type { BundledTypeEvidence } from '#shared/comparison/evidence/types.defs';
 import type { ParsedPackageMetadata } from '#shared/comparison/package/package.defs';
 
@@ -14,6 +16,76 @@ export type SurfaceBadge = {
   href?: string;
 };
 
+const isMjs = Str.endsWith('.mjs');
+
+const isCjs = Str.endsWith('.cjs');
+
+const isJs = Str.endsWith('.js');
+
+const isCts = Str.endsWith('.cts');
+
+const isTypesVersion = Str.startsWith('types@');
+
+const isTypesPackage = Str.startsWith('@types/');
+
+const isScoped = Str.startsWith('@');
+
+const unScope = Str.slice(1);
+
+const encodeTypesScope = Str.replace('/', '__');
+
+const isDeclaration: (value: string) => boolean = Schema.is(Schema.String.check(Schema.isPattern(/\.d\.[cm]?ts$/)));
+
+const isTypeScript: (value: string) => boolean = Schema.is(Schema.String.check(Schema.isPattern(/\.[cm]ts$/)));
+
+const hasExtension: (value: string) => boolean = Schema.is(Schema.String.check(Schema.isPattern(/\.[^/]+$/)));
+
+const isTypeCondition = Predicate.or(Schema.is(Schema.Literal('types')), isTypesVersion);
+
+const isTypesBadgeName = Schema.is(Schema.Literal('TYPES'));
+
+const isModule = Schema.is(Schema.Literal('module'));
+
+const isCommonjs = Schema.is(Schema.Literal('commonjs'));
+
+const isExplicitType = Schema.is(Schema.Literals(['module', 'commonjs']));
+
+const isArchive = Schema.is(Schema.Literal('archive'));
+
+const isUnavailable = Schema.is(Schema.Literal('unavailable'));
+
+const isZero = Schema.is(Schema.Literal(0));
+
+const hasText = (value: string | null | undefined): value is string => Bool.Boolean(value);
+
+const hasTarget = ({ target }: SurfaceBranch) => Bool.Boolean(target);
+
+const isBundledTypes = Predicate.and(
+  (badge: SurfaceBadge) => isTypesBadgeName(badge.name),
+  Predicate.or(
+    (badge: SurfaceBadge) => isStrong(badge.confidence),
+    (badge: SurfaceBadge) => isArchive(badge.source),
+  ),
+);
+
+const isNotTypes = Predicate.not((badge: SurfaceBadge) => isTypesBadgeName(badge.name));
+
+const isStrong = Schema.is(Schema.Literal('strong'));
+
+const hasEsmCondition = Predicate.or(Arr.contains<string>('import'), Arr.contains<string>('module'));
+
+const badgeOrder = ['ESM', 'CJS', 'TYPES'] as const;
+
+const exportBranches = Arr.flatMap((value: Schema.Json) => declarationBranches(value));
+
+const fieldTypesBadges = Arr.flatMap(declaredTypesBadge);
+
+const retainStrongerBadge = (badges: Partial<Record<SurfaceBadge['name'], SurfaceBadge>>, badge: SurfaceBadge) => {
+  if (Bool.not(isStrong(badges[badge.name]?.confidence))) badges[badge.name] = badge;
+
+  return badges;
+};
+
 function evidence(name: SurfaceBadge['name'], confidence: SurfaceBadge['confidence'], reason: string): SurfaceBadge {
   return {
     name,
@@ -24,14 +96,14 @@ function evidence(name: SurfaceBadge['name'], confidence: SurfaceBadge['confiden
 
 function ambiguousFormatBadges(target: string, conditions: readonly string[]): SurfaceBadge[] {
   const badges: SurfaceBadge[] = [];
-  const esmHint = conditions.includes('import') || conditions.includes('module');
+  const esmHint = hasEsmCondition(conditions);
 
   if (esmHint)
     badges.push(
       evidence('ESM', 'possible', `${target} has an ESM-oriented condition without an explicit file format.`),
     );
 
-  if (conditions.includes('require') || (!esmHint && (target.endsWith('.js') || conditions.includes('main')))) {
+  if (Arr.contains(conditions, 'require') || (!esmHint && (isJs(target) || Arr.contains(conditions, 'main')))) {
     badges.push(
       evidence('CJS', 'possible', `${target} may use CommonJS conventions, but its file format is not explicit.`),
     );
@@ -41,13 +113,13 @@ function ambiguousFormatBadges(target: string, conditions: readonly string[]): S
 }
 
 function explicitFormatEvidence(target: string, type: ModuleFormat['type']): SurfaceBadge | null {
-  if (target.endsWith('.mjs')) return evidence('ESM', 'strong', `${target} explicitly declares the file format.`);
+  if (isMjs(target)) return evidence('ESM', 'strong', `${target} explicitly declares the file format.`);
 
-  if (target.endsWith('.cjs')) return evidence('CJS', 'strong', `${target} explicitly declares the file format.`);
+  if (isCjs(target)) return evidence('CJS', 'strong', `${target} explicitly declares the file format.`);
 
-  if (target.endsWith('.js') && (type === 'module' || type === 'commonjs')) {
+  if (isJs(target) && isExplicitType(type)) {
     return evidence(
-      type === 'module' ? 'ESM' : 'CJS',
+      isModule(type) ? 'ESM' : 'CJS',
       'strong',
       `${target} uses the package's explicit type: ${type}. Nested package rules may differ.`,
     );
@@ -57,50 +129,50 @@ function explicitFormatEvidence(target: string, type: ModuleFormat['type']): Sur
 }
 
 function entryBadges({ target, conditions }: SurfaceBranch, type: ModuleFormat['type']): SurfaceBadge[] {
-  if (!target) return [];
+  if (!hasText(target)) return [];
 
-  if (
-    /\.d\.[cm]?ts$/.test(target) ||
-    conditions.some((condition) => condition === 'types' || condition.startsWith('types@'))
-  ) {
+  if (isDeclaration(target) || Arr.some(conditions, isTypeCondition)) {
     return [evidence('TYPES', 'strong', `Type declarations point to ${target}.`)];
   }
 
   const explicit = explicitFormatEvidence(target, type);
 
-  if (explicit) return [explicit];
+  if (Predicate.isNotNull(explicit)) return [explicit];
 
-  if (/\.[cm]ts$/.test(target)) {
+  if (isTypeScript(target)) {
     return [
       evidence(
-        target.endsWith('.cts') ? 'CJS' : 'ESM',
+        isCts(target) ? 'CJS' : 'ESM',
         'possible',
         `${target} is a TypeScript source target; loading depends on tooling.`,
       ),
     ];
   }
 
-  return target.endsWith('.js') || !/\.[^/]+$/.test(target) ? ambiguousFormatBadges(target, conditions) : [];
+  return isJs(target) || Bool.not(hasExtension(target)) ? ambiguousFormatBadges(target, conditions) : [];
 }
 
 function manifestBadges(format: ModuleFormat, entries: readonly SurfaceBranch[]): SurfaceBadge[] {
-  const badges = [format.types, format.typings].flatMap((target) =>
-    target ? [evidence('TYPES', 'strong', `The package declares bundled types at ${target}.`)] : [],
-  );
+  const badges = fieldTypesBadges([format.types, format.typings]);
 
-  if (format.module) badges.push(...entryBadges({ conditions: ['module'], target: format.module }, format.type));
+  if (hasText(format.module))
+    badges.push(...entryBadges({ conditions: ['module'], target: format.module }, format.type));
 
-  if (!entries.length && format.exports === undefined && (format.type === 'module' || format.type === 'commonjs')) {
+  if (
+    !Arr.isReadonlyArrayNonEmpty(entries) &&
+    Predicate.isUndefined(format.exports) &&
+    (isModule(format.type) || isCommonjs(format.type))
+  ) {
     badges.push(
       evidence(
-        format.type === 'module' ? 'ESM' : 'CJS',
+        isModule(format.type) ? 'ESM' : 'CJS',
         'possible',
         `The package declares type: ${format.type}, but no entry target is listed.`,
       ),
     );
   }
 
-  if (declarationBranches(format.typesVersions).some(({ target }) => target)) {
+  if (Arr.some(declarationBranches(format.typesVersions), hasTarget)) {
     badges.push(
       evidence(
         'TYPES',
@@ -114,7 +186,12 @@ function manifestBadges(format: ModuleFormat, entries: readonly SurfaceBranch[])
 }
 
 function archiveTypesBadge(bundledTypes?: BundledTypeEvidence): SurfaceBadge | null {
-  if (!bundledTypes || bundledTypes.status === 'unavailable' || bundledTypes.matchedTargetCount === 0) return null;
+  if (
+    Predicate.isNullish(bundledTypes) ||
+    isUnavailable(bundledTypes.status) ||
+    isZero(bundledTypes.matchedTargetCount)
+  )
+    return null;
 
   return {
     name: 'TYPES',
@@ -125,40 +202,41 @@ function archiveTypesBadge(bundledTypes?: BundledTypeEvidence): SurfaceBadge | n
 }
 
 export function packageSurfaceBadges(format: ModuleFormat, bundledTypes?: BundledTypeEvidence): SurfaceBadge[] {
-  const entries = [...exportDeclarations(format.exports).values()].flatMap((value) => declarationBranches(value));
+  const entries = exportBranches(Arr.fromIterable(MutableHashMap.values(exportDeclarations(format.exports))));
 
-  if (format.exports === undefined && format.main) entries.push({ conditions: ['main'], target: format.main });
+  if (Predicate.isUndefined(format.exports) && hasText(format.main))
+    entries.push({ conditions: ['main'], target: format.main });
 
-  const badges = new Map<SurfaceBadge['name'], SurfaceBadge>();
+  const initial: Partial<Record<SurfaceBadge['name'], SurfaceBadge>> = {};
 
-  for (const badge of [
-    ...entries.flatMap((entry) => entryBadges(entry, format.type)),
-    ...manifestBadges(format, entries),
-  ]) {
-    if (badges.get(badge.name)?.confidence !== 'strong') badges.set(badge.name, badge);
-  }
+  const badges = Arr.reduce(
+    Arr.appendAll(
+      Arr.flatMap(entries, (entry) => entryBadges(entry, format.type)),
+      manifestBadges(format, entries),
+    ),
+    initial,
+    retainStrongerBadge,
+  );
 
   const shipped = archiveTypesBadge(bundledTypes);
 
-  if (shipped && badges.get('TYPES')?.confidence !== 'strong') badges.set('TYPES', shipped);
+  if (Predicate.isNotNull(shipped) && Bool.not(isStrong(badges.TYPES?.confidence))) badges.TYPES = shipped;
 
-  return (['ESM', 'CJS', 'TYPES'] as const).flatMap((name) => {
-    const badge = badges.get(name);
+  return Arr.flatMap(badgeOrder, (name) => {
+    const badge = badges[name];
 
-    return badge ? [badge] : [];
+    return Predicate.isUndefined(badge) ? [] : [badge];
   });
 }
 
 export function typesPackageName(name: string): string | null {
-  if (!name || name.startsWith('@types/')) return null;
+  if (Str.isEmpty(name) || isTypesPackage(name)) return null;
 
-  return `@types/${name.startsWith('@') ? name.slice(1).replace('/', '__') : name}`;
+  return `@types/${isScoped(name) ? encodeTypesScope(unScope(name)) : name}`;
 }
 
 export function hasBundledTypesEvidence(badges: readonly SurfaceBadge[]): boolean {
-  return badges.some(
-    (badge) => badge.name === 'TYPES' && (badge.confidence === 'strong' || badge.source === 'archive'),
-  );
+  return Arr.some(badges, isBundledTypes);
 }
 
 export function withExternalTypes(
@@ -166,12 +244,13 @@ export function withExternalTypes(
   metadata: Pick<ParsedPackageMetadata, 'name' | 'latestRelease'> | null,
   comparedVersion: string,
 ): readonly SurfaceBadge[] {
-  if (!metadata || hasBundledTypesEvidence(badges)) return badges;
+  if (Predicate.isNullish(metadata) || hasBundledTypesEvidence(badges)) return badges;
 
   const packageName = metadata.name;
-  const deprecation = metadata.latestRelease?.deprecated?.trim();
+  const notice = metadata.latestRelease?.deprecated;
+  const deprecation = Predicate.isUndefined(notice) ? undefined : Str.trim(notice);
 
-  const detail = deprecation
+  const detail = hasText(deprecation)
     ? `The latest release, ${packageName}@${metadata.latestRelease?.version}, is deprecated. Check whether package version ${comparedVersion} needs external types and which @types version applies. Maintainer notice: ${deprecation}`
     : `${packageName} exists. Check its supported package versions; compatibility with package version ${comparedVersion} has not been verified.`;
 
@@ -183,7 +262,11 @@ export function withExternalTypes(
     href: `https://npmx.dev/package/${packageName}`,
   };
 
-  if (deprecation) external.warning = 'deprecated-external-types';
+  if (hasText(deprecation)) external.warning = 'deprecated-external-types';
 
-  return [...badges.filter((badge) => badge.name !== 'TYPES'), external];
+  return Arr.append(Arr.filter(badges, isNotTypes), external);
+}
+
+function declaredTypesBadge(target: string | undefined): SurfaceBadge[] {
+  return Bool.Boolean(target) ? [evidence('TYPES', 'strong', `The package declares bundled types at ${target}.`)] : [];
 }

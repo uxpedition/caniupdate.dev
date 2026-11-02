@@ -1,4 +1,4 @@
-import { Array, Match, Order, Result } from 'effect';
+import { Array, Match, MutableHashMap, Option, Order, Result } from 'effect';
 
 import type {
   InstallInspection,
@@ -10,10 +10,10 @@ export function compareInstallImplementation(
   from: InstallInspection,
   to: InstallInspection,
 ): InstallImplementationComparison {
-  const previous = new Map(Array.map(from.files, (file) => [file.path, file.sha256]));
+  const previous = MutableHashMap.fromIterable(Array.map(from.files, (file) => [file.path, file.sha256] as const));
 
   const changedFiles = Array.filterMap(to.files, (file) => {
-    const before = previous.get(file.path);
+    const before = Option.getOrUndefined(MutableHashMap.get(previous, file.path));
 
     return before !== undefined && before !== file.sha256 ? Result.succeed(file.path) : Result.failVoid;
   });

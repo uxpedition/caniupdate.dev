@@ -1,4 +1,5 @@
-import { Effect, Predicate, Schema } from 'effect';
+import { Boolean as Bool, Effect, Match, Number as Num, Option, Predicate, Result, Schema } from 'effect';
+import { constVoid } from 'effect/Function';
 
 import type { TelemetryRuntime } from '#shared/telemetry/telemetry';
 import { TelemetryCountBucketSchema, telemetryDecimal } from '#shared/telemetry/telemetryFields';
@@ -33,28 +34,33 @@ const diagnose = (record: () => void): void => {
   }
 };
 
-/** Reads the clock without ever throwing; a missing reading omits `durationMs` instead of guessing one. */
-const readClock = (): number | undefined => {
-  try {
-    return performance.now();
-  } catch {
-    return undefined;
-  }
-};
+// Effect's monotonic clock rounds to integer nanoseconds (and may select another source).
+// Keep the browser's fractional-millisecond reading and receiver, including a missing/throwing performance API.
+const monotonicMillis = () => performance.now();
+
+/** A missing start reading omits duration rather than guessing one. */
+const optionalStartTime = () => Result.getOrUndefined(Result.try(monotonicMillis));
 
 type CountBucket = typeof TelemetryCountBucketSchema.Type;
 
-const countBucket = (count: number): CountBucket => {
-  if (count === 0) return '0';
+// Number.Order sorts NaN below numbers; native <= must instead reject it.
+const notNaN = Predicate.not(Number.isNaN);
 
-  if (count === 1) return '1';
+const atMostTen = Predicate.and(notNaN, Num.isLessThanOrEqualTo(10));
 
-  if (count <= 10) return '2-10';
+const atMostFifty = Predicate.and(notNaN, Num.isLessThanOrEqualTo(50));
 
-  if (count <= 50) return '11-50';
+// Keep Math.random's source and completion-time call; Effect Random uses a different entropy owner.
+// Native >= rejects NaN, so a NaN draw still takes the reporting branch.
+const skipSuccess = Predicate.and(notNaN, Num.isGreaterThanOrEqualTo(PACKAGE_REQUEST_SUCCESS_SAMPLE_RATE));
 
-  return '51+';
-};
+const countBucket = Match.type<number>().pipe(
+  Match.when(0, (): CountBucket => '0'),
+  Match.when(1, (): CountBucket => '1'),
+  Match.when(atMostTen, (): CountBucket => '2-10'),
+  Match.when(atMostFifty, (): CountBucket => '11-50'),
+  Match.orElse((): CountBucket => '51+'),
+);
 
 type PackageRequestFailureClassification = {
   readonly reason: 'invalid-input' | 'upstream' | 'transport';
@@ -70,19 +76,26 @@ type PackageRequestAnnotations = {
 );
 
 /** Only the numeric HTTP status is read. The error's message and cause are never copied into telemetry. */
-const failureClassification = (cause: unknown): PackageRequestFailureClassification => {
-  if (!Predicate.isObjectOrArray(cause)) return { reason: 'transport' };
+const httpFailure = Match.type<boolean>().pipe(
+  Match.when(true, (): PackageRequestFailureClassification => ({ reason: 'invalid-input', statusClass: '4xx' })),
+  Match.orElse((): PackageRequestFailureClassification => ({ reason: 'upstream', statusClass: '5xx' })),
+);
 
-  const status = Predicate.hasProperty(cause, 'status')
-    ? cause.status
-    : Predicate.hasProperty(cause, 'statusCode')
-      ? cause.statusCode
-      : undefined;
+const classifyStatus = Match.type<unknown>().pipe(
+  Match.when(isHttpErrorStatus, (status) => httpFailure(Num.isLessThan(status, 500))),
+  Match.orElse((): PackageRequestFailureClassification => ({ reason: 'transport' })),
+);
 
-  if (!isHttpErrorStatus(status)) return { reason: 'transport' };
+const classifyHttpFailure = Match.type<object>().pipe(
+  Match.when(Predicate.hasProperty('status'), (cause) => classifyStatus(cause.status)),
+  Match.when(Predicate.hasProperty('statusCode'), (cause) => classifyStatus(cause.statusCode)),
+  Match.orElse((): PackageRequestFailureClassification => ({ reason: 'transport' })),
+);
 
-  return status < 500 ? { reason: 'invalid-input', statusClass: '4xx' } : { reason: 'upstream', statusClass: '5xx' };
-};
+const failureClassification = Match.type<unknown>().pipe(
+  Match.when(Predicate.isObjectOrArray, classifyHttpFailure),
+  Match.orElse((): PackageRequestFailureClassification => ({ reason: 'transport' })),
+);
 
 const emit = (
   telemetry: TelemetryRuntime,
@@ -91,6 +104,65 @@ const emit = (
 ): void => {
   telemetry.runSync(Effect.logInfo(event).pipe(Effect.annotateLogs(attributes)));
 };
+
+const addDuration = (annotations: PackageRequestAnnotations, startedAt: number | undefined): void => {
+  Option.match(Option.fromUndefinedOr(startedAt), {
+    onNone: constVoid,
+    onSome: (started) => {
+      annotations.durationMs = telemetryDecimal(Num.subtract(monotonicMillis(), started));
+    },
+  });
+};
+
+const recordPackageFailure = (
+  telemetry: TelemetryRuntime | undefined,
+  flow: PackageRequestFlow,
+  signal: AbortSignal,
+  cause: unknown,
+  startedAt: number | undefined,
+): void =>
+  Option.match(Option.fromUndefinedOr(telemetry), {
+    onNone: constVoid,
+    onSome: (runtime) =>
+      Bool.match(signal.aborted, {
+        onTrue: constVoid,
+        onFalse: () => {
+          const annotations: PackageRequestAnnotations = {
+            ...failureClassification(cause),
+            operation: flow.operation,
+            outcome: 'failure',
+          };
+
+          addDuration(annotations, startedAt);
+          emit(runtime, flow.event, annotations);
+        },
+      }),
+  });
+
+const recordPackageSuccess = <Value>(
+  telemetry: TelemetryRuntime | undefined,
+  flow: PackageRequestFlow,
+  value: Value,
+  resultCount: (value: Value) => number,
+  startedAt: number | undefined,
+): void =>
+  Option.match(Option.fromUndefinedOr(telemetry), {
+    onNone: constVoid,
+    onSome: (runtime) =>
+      Bool.match(skipSuccess(Math.random()), {
+        onTrue: constVoid,
+        onFalse: () => {
+          const annotations: PackageRequestAnnotations = {
+            operation: flow.operation,
+            outcome: 'success',
+            resultCount: countBucket(resultCount(value)),
+          };
+
+          addDuration(annotations, startedAt);
+          emit(runtime, flow.event, annotations);
+        },
+      }),
+  });
 
 /**
  * Runs one package request and reports its completion. The request's value, rejection, and abort behavior are returned
@@ -103,41 +175,21 @@ export const reportPackageRequest = async <Value>(
   request: () => Promise<Value>,
   resultCount: (value: Value) => number,
 ): Promise<Value> => {
-  const startedAt = readClock();
+  // Vue Query owns the Promise and abort lifetime. Keep the single native await and original rejection identity;
+  // running this request in another fiber would add a settlement boundary even with diagnostics disabled.
+  const startedAt = optionalStartTime();
 
   let value: Value;
 
   try {
     value = await request();
   } catch (cause) {
-    diagnose(() => {
-      if (Predicate.isUndefined(telemetry) || signal.aborted) return;
-
-      const annotations: PackageRequestAnnotations = {
-        ...failureClassification(cause),
-        operation: flow.operation,
-        outcome: 'failure',
-      };
-
-      if (startedAt !== undefined) annotations.durationMs = telemetryDecimal(performance.now() - startedAt);
-      emit(telemetry, flow.event, annotations);
-    });
+    diagnose(() => recordPackageFailure(telemetry, flow, signal, cause, startedAt));
 
     throw cause;
   }
 
-  diagnose(() => {
-    if (Predicate.isUndefined(telemetry) || Math.random() >= PACKAGE_REQUEST_SUCCESS_SAMPLE_RATE) return;
-
-    const annotations: PackageRequestAnnotations = {
-      operation: flow.operation,
-      outcome: 'success',
-      resultCount: countBucket(resultCount(value)),
-    };
-
-    if (startedAt !== undefined) annotations.durationMs = telemetryDecimal(performance.now() - startedAt);
-    emit(telemetry, flow.event, annotations);
-  });
+  diagnose(() => recordPackageSuccess(telemetry, flow, value, resultCount, startedAt));
 
   return value;
 };
@@ -151,9 +203,11 @@ export const reportComparisonNavigation = (
   navigation: ComparisonNavigationOutcome,
   identity: Readonly<Record<string, string | undefined>> = {},
 ): void => {
-  diagnose(() => {
-    if (Predicate.isUndefined(telemetry)) return;
-
-    emit(telemetry, 'comparison.navigation.completed', { ...identity, operation: 'navigation', ...navigation });
-  });
+  diagnose(() =>
+    Option.match(Option.fromUndefinedOr(telemetry), {
+      onNone: constVoid,
+      onSome: (runtime) =>
+        emit(runtime, 'comparison.navigation.completed', { ...identity, operation: 'navigation', ...navigation }),
+    }),
+  );
 };

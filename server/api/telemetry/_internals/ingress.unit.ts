@@ -199,6 +199,42 @@ describe('telemetry ingress', () => {
     expect(isSameOriginTelemetryRequest(new Request('http://localhost:3000/api/telemetry/v1/traces'))).toBe(false);
   });
 
+  it('decodes native reader Promises without inspecting an own then property', async () => {
+    const bytes = new TextEncoder().encode(JSON.stringify(logPayload()));
+
+    const reader = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(bytes);
+        controller.close();
+      },
+    }).getReader();
+
+    const request = {
+      method: 'POST',
+      url: 'http://localhost:3000/api/telemetry/v1/logs',
+      headers: new Headers({ origin: 'http://localhost:3000', 'content-type': 'application/json' }),
+      body: {
+        cancel: () => reader.cancel(),
+        getReader: () => ({
+          read: () => {
+            const promise = reader.read();
+            Object.defineProperty(promise, 'then', {
+              get() {
+                throw new Error('Native await must not inspect this property');
+              },
+            });
+
+            return promise;
+          },
+          cancel: () => reader.cancel(),
+          releaseLock: () => reader.releaseLock(),
+        }),
+      },
+    };
+
+    await expect(readBoundedTelemetryBody(request, 'logs')).resolves.toEqual(logPayload());
+  });
+
   it('converts a legacy H3 Node request into a cancellable bounded Web stream', async () => {
     const incoming = new PassThrough();
 
@@ -524,6 +560,55 @@ describe('telemetry ingress', () => {
     }
 
     expect(distinctClientDenied).toBe(true);
+  });
+
+  it('holds admission until a native fetch Promise settles without reading its own then property', async () => {
+    const admission = createTelemetryAdmission();
+    const occupied: Array<() => void> = [];
+
+    for (let client = 0; client < 7; client += 1) {
+      const release = admission.acquire(`client-${client}`);
+
+      if (release === undefined) throw new Error('Expected capacity for the first seven clients');
+      occupied.push(release);
+    }
+
+    const upstream = Promise.withResolvers<Response>();
+    Object.defineProperty(upstream.promise, 'then', {
+      get() {
+        throw new Error('Native await must not inspect this property');
+      },
+    });
+    const tasks: Promise<void>[] = [];
+    let extra: (() => void) | undefined;
+
+    try {
+      const response = await handleTelemetryIngress(
+        new Request('http://localhost:3000/api/telemetry/v1/logs', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', origin: 'http://localhost:3000' },
+          body: JSON.stringify(logPayload()),
+        }),
+        'logs',
+        {
+          endpoint: 'http://127.0.0.1:4318',
+          admission,
+          clientKey: 'eighth-client',
+          waitUntil: (task) => tasks.push(task),
+          fetcher: () => upstream.promise,
+        },
+      );
+
+      expect(response.status).toBe(200);
+      extra = admission.acquire('ninth-client');
+      expect(extra).toBeUndefined();
+    } finally {
+      upstream.resolve(new Response(null, { status: 200 }));
+      await Promise.all(tasks);
+      extra?.();
+
+      for (const release of occupied) release();
+    }
   });
 
   it('forwards only decoded telemetry to the fixed OTLP path with forced browser identity', async () => {

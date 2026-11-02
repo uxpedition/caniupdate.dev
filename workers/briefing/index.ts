@@ -4,19 +4,26 @@
 
 import type * as Cloudflare from '@cloudflare/workers-types';
 import { WorkerEntrypoint } from 'cloudflare:workers';
-import { Schema } from 'effect';
+import { Array, Cause, Effect, Exit, Match, Option, Predicate, Schema, String } from 'effect';
 
 import { briefingEvidenceHash } from '../../server/comparison/briefing/generation';
 import { readStoredBriefing } from '../../server/comparison/briefing/store';
 import { BriefingEvidenceSchema } from '../../shared/comparison/briefing/briefing.defs';
-import type { BriefingEvidence } from '../../shared/comparison/briefing/briefing.defs';
+import type { AvailablePackageBriefing, BriefingEvidence } from '../../shared/comparison/briefing/briefing.defs';
 import type { BriefingServiceResult } from '../../shared/comparison/briefing/briefingService.defs';
 import { decodeStoredBriefingResult } from '../../shared/comparison/briefing/storedBriefing.defs';
 import type { StoredBriefingResult } from '../../shared/comparison/briefing/storedBriefing.defs';
 import { decodeRateLimitCaller, type RateLimitCaller } from '../../shared/request/rateLimit.defs';
 import type { TelemetryRuntimeOptions, TelemetryWaitUntil } from '../../shared/telemetry/telemetry';
 import { briefingAllowedOrigins } from './allowedOrigins';
-import { BriefingSubmissionError, decodeQueueJob, type BriefingEnv, type BriefingJobMessage } from './jobState';
+import { awaitJobPromise, runJobPromise } from './jobRuntime';
+import {
+  BriefingSubmissionError,
+  decodeQueueJob,
+  type BriefingEnv,
+  type BriefingJobMessage,
+  type BriefingQueueDelivery,
+} from './jobState';
 import { briefingTelemetryOptions, emitBriefingFlowEvent, type BriefingFlowFields } from './jobTrace';
 
 // Wrangler requires every Durable Object class named by a binding or a migration to be exported from the entrypoint
@@ -44,6 +51,45 @@ const EVENTS_PATH = /^\/api\/briefings\/([0-9a-f]{64})\/events$/;
 
 const decodeEvidence = Schema.decodeUnknownSync(BriefingEvidenceSchema, { errors: 'all' });
 
+// Keep native thrown values at the Worker boundary, rather than exposing Effect's runtime error wrapper.
+const unwrapExit = <A, E>(exit: Exit.Exit<A, E>): A => {
+  if (Exit.isFailure(exit)) throw Cause.squash(exit.cause);
+
+  return exit.value;
+};
+
+const runSync = <A, E>(program: Effect.Effect<A, E>): A => unwrapExit(Effect.runSyncExit(program));
+
+const invalidResponse = () => new BriefingSubmissionError('invalid-response');
+
+const queueDecision = Match.type<BriefingQueueDelivery['delivery']>().pipe(
+  Match.withReturnType<BriefingFlowFields>(),
+  Match.when('current', () => ({ outcome: 'ack' })),
+  Match.orElse((delivery) => ({ outcome: 'ignored', reason: delivery })),
+);
+
+const eventPathMatch = String.match(EVENTS_PATH);
+
+const eventHash = Option.flatMap((match: RegExpMatchArray) => Array.get(match, 1));
+
+const storedResult = Match.fn(
+  (briefing: AvailablePackageBriefing | undefined, _evidence: BriefingEvidence) => briefing,
+).pipe(
+  Match.when(undefined, (_briefing, _original, evidence) => ({
+    status: 'missing' as const,
+    packageName: evidence.packageName,
+    from: evidence.from,
+    to: evidence.to,
+  })),
+  Match.orElse((briefing, _original, evidence) => ({
+    status: 'available' as const,
+    packageName: evidence.packageName,
+    from: evidence.from,
+    to: evidence.to,
+    briefing,
+  })),
+);
+
 /** One Queue decision: the fixed `queue` operation and trigger are supplied here, never by the caller. */
 const emitQueueDecision = (
   fields: BriefingFlowFields,
@@ -63,35 +109,53 @@ const emitQueueDecision = (
  * generation is acked once the object has classified it; only an unexpected failure is retried. The decoded pointer
  * is the only value the object receives.
  */
-const settleQueueDelivery = async (
+const settleQueueDelivery = Effect.fnUntraced(function* (
   message: Cloudflare.Message<BriefingJobMessage>,
   env: BriefingEnv,
   options: TelemetryRuntimeOptions,
   waitUntil: TelemetryWaitUntil,
-): Promise<void> => {
+) {
   const job = decodeQueueJob(message.body);
 
-  if (job === undefined) {
+  if (Predicate.isUndefined(job)) {
     emitQueueDecision({ outcome: 'ignored', reason: 'malformed' }, options, waitUntil);
     message.ack();
 
     return;
   }
 
-  try {
-    const jobs = env.BRIEFING_JOBS;
-    const { delivery, flow } = await jobs.get(jobs.idFromName(job.hash)).run(job);
+  yield* Effect.gen(function* () {
+    // Native await must observe the RPC promise, not call its own `then` directly. Resume with the value
+    // rather than returning it through another Promise, which would assimilate a result's `then` again.
+    // https://tc39.es/ecma262/#await
+    const result = yield* Effect.callback<BriefingQueueDelivery, unknown>((resume) => {
+      void (async () => {
+        try {
+          const jobs = env.BRIEFING_JOBS;
+          const result = await jobs.get(jobs.idFromName(job.hash)).run(job);
+          resume(Effect.succeed(result));
+        } catch (cause) {
+          resume(Effect.fail(cause));
+        }
+      })();
+    });
 
-    const decision: BriefingFlowFields =
-      delivery === 'current' ? { outcome: 'ack' } : { outcome: 'ignored', reason: delivery };
+    const { delivery, flow } = result;
+    const decision = queueDecision(delivery);
 
     emitQueueDecision({ ...flow, ...decision }, options, waitUntil);
     message.ack();
-  } catch {
-    emitQueueDecision({ outcome: 'retry', reason: 'unexpected' }, options, waitUntil);
-    message.retry();
-  }
-};
+  }).pipe(
+    // The original recovery region includes result getters, flow projection, diagnostics and the success ack.
+    // Malformed ack/decode and retry failures remain outside it.
+    Effect.catchCause(() =>
+      Effect.sync(() => {
+        emitQueueDecision({ outcome: 'retry', reason: 'unexpected' }, options, waitUntil);
+        message.retry();
+      }),
+    ),
+  );
+});
 
 /**
  * Nuxt's private submission path. It only addresses the job that the decoded packet hashes to; the object itself
@@ -103,49 +167,83 @@ const settleQueueDelivery = async (
  */
 export class BriefingSubmitter extends WorkerEntrypoint<BriefingEnv> {
   async submit(packet: BriefingEvidence, caller: RateLimitCaller): Promise<BriefingServiceResult> {
-    let evidence: BriefingEvidence;
+    return runSync(BriefingSubmitter.#submitEffect.call(this, packet, caller));
+  }
 
-    try {
-      evidence = decodeEvidence(packet);
-      caller = decodeRateLimitCaller(caller);
-    } catch {
-      throw new BriefingSubmissionError('invalid-response');
-    }
-
+  static #submitEffect = Effect.fnUntraced(function* (
+    this: BriefingSubmitter,
+    packet: BriefingEvidence,
+    caller: RateLimitCaller,
+  ) {
+    const evidence = yield* Effect.try({ try: () => decodeEvidence(packet), catch: invalidResponse });
+    const decodedCaller = yield* Effect.try({ try: () => decodeRateLimitCaller(caller), catch: invalidResponse });
     const jobs = this.env.BRIEFING_JOBS;
 
-    return jobs.get(jobs.idFromName(briefingEvidenceHash(evidence))).submit(evidence, caller);
-  }
+    // Return the native RPC value untouched; workerd owns its object lifecycle.
+    // https://developers.cloudflare.com/workers/runtime-apis/rpc/lifecycle/
+    return jobs.get(jobs.idFromName(briefingEvidenceHash(evidence))).submit(evidence, decodedCaller);
+  });
 
   /** Read only the D1 success row; a miss never looks up or mutates a Durable Object job. */
   async read(packet: BriefingEvidence): Promise<StoredBriefingResult> {
-    let evidence: BriefingEvidence;
-
-    try {
-      evidence = decodeEvidence(packet);
-    } catch {
-      throw new BriefingSubmissionError('invalid-response');
-    }
+    const evidence = runSync(Effect.try({ try: () => decodeEvidence(packet), catch: invalidResponse }));
 
     let briefing;
 
+    // Keep the native D1 await and its rejection region separate from synchronous decoding/return.
+    // Effect.tryPromise observes `.then` directly; native await need not do so for a native Promise.
+    // https://tc39.es/ecma262/#await
     try {
       briefing = await readStoredBriefing(this.env.BRIEFINGS_DB, briefingEvidenceHash(evidence));
     } catch {
       throw new BriefingSubmissionError('cache-error');
     }
 
-    try {
-      return decodeStoredBriefingResult(
-        briefing === undefined
-          ? { status: 'missing', packageName: evidence.packageName, from: evidence.from, to: evidence.to }
-          : { status: 'available', packageName: evidence.packageName, from: evidence.from, to: evidence.to, briefing },
-      );
-    } catch {
-      throw new BriefingSubmissionError('invalid-response');
-    }
+    return runSync(
+      Effect.try({
+        try: () => decodeStoredBriefingResult(storedResult(briefing, evidence)),
+        catch: invalidResponse,
+      }),
+    );
   }
 }
+
+/** Ordered public admission; only the accepted branch can address a job, and it only calls fetch. */
+const publicSocketResponse = Effect.fnUntraced(function* (request: Request, env: BriefingEnv) {
+  if (String.Equivalence(yield* Effect.sync(() => request.method), 'POST')) {
+    return Response.json({ error: 'Method not allowed' }, { status: 405, headers: JSON_HEADERS });
+  }
+
+  // URL parsing and response construction belong to the native Web ABI; Effect owns route selection.
+  const hash = String.Equivalence(yield* Effect.sync(() => request.method), 'GET')
+    ? Option.getOrUndefined(eventHash(eventPathMatch(yield* Effect.sync(() => new URL(request.url).pathname))))
+    : undefined;
+
+  if (Predicate.isUndefined(hash)) return new Response('Not Found', { status: 404, headers: TEXT_HEADERS });
+
+  const upgrade = yield* Effect.sync(() => request.headers.get('Upgrade'));
+
+  if (Predicate.isNullish(upgrade) || !String.Equivalence(String.toLowerCase(upgrade), 'websocket')) {
+    return new Response('Upgrade Required', { status: 426, headers: TEXT_HEADERS });
+  }
+
+  // Read configured origins before the request header. Membership stays byte-for-byte, not URL-normalized.
+  const origins = briefingAllowedOrigins(yield* Effect.sync(() => env.BRIEFING_ALLOWED_ORIGIN));
+
+  const origin = yield* Effect.sync(() => request.headers.get('Origin'));
+
+  if (!Array.contains(origins, Predicate.isNullish(origin) ? '' : origin)) {
+    return new Response('Forbidden', { status: 403, headers: TEXT_HEADERS });
+  }
+
+  // The object owns the native 101/socket response; relay it by identity without decoding or reconstruction.
+  // Native RPC await preserves an own `then`; immediate refusals must not gain an extra await turn.
+  return yield* awaitJobPromise(() => {
+    const jobs = env.BRIEFING_JOBS;
+
+    return jobs.get(jobs.idFromName(hash)).fetch(request);
+  });
+});
 
 export default {
   /**
@@ -154,30 +252,8 @@ export default {
    * not a browser upgrade from one of the configured Origins is refused here — and nothing on this path writes,
    * enqueues, or generates.
    */
-  async fetch(request: Request, env: BriefingEnv): Promise<Response> {
-    if (request.method === 'POST') {
-      return Response.json({ error: 'Method not allowed' }, { status: 405, headers: JSON_HEADERS });
-    }
-
-    const hash = request.method === 'GET' ? EVENTS_PATH.exec(new URL(request.url).pathname)?.at(1) : undefined;
-
-    if (hash === undefined) {
-      return new Response('Not Found', { status: 404, headers: TEXT_HEADERS });
-    }
-
-    if (request.headers.get('Upgrade')?.toLowerCase() !== 'websocket') {
-      return new Response('Upgrade Required', { status: 426, headers: TEXT_HEADERS });
-    }
-
-    // One of the exact configured Origins, never a prefix or suffix of one: a look-alike site must not read a briefing.
-    if (!briefingAllowedOrigins(env.BRIEFING_ALLOWED_ORIGIN).includes(request.headers.get('Origin') ?? '')) {
-      return new Response('Forbidden', { status: 403, headers: TEXT_HEADERS });
-    }
-
-    // The object answers its own 101 with the accepted client end; this route only relays the upgrade.
-    const jobs = env.BRIEFING_JOBS;
-
-    return await jobs.get(jobs.idFromName(hash)).fetch(request);
+  fetch(request: Request, env: BriefingEnv): Promise<Response> {
+    return runJobPromise(publicSocketResponse(request, env));
   },
 
   /** One delivery at a time; the object decides whether this generation still needs work. */
@@ -185,8 +261,10 @@ export default {
     const options = briefingTelemetryOptions(env.OTEL_EXPORTER_OTLP_ENDPOINT, env.OTEL_EXPORTER_OTLP_HEADERS);
     const waitUntil = ctx.waitUntil.bind(ctx);
 
+    // Native iteration/await preserves iterator closing and the original delivery phases without copying the batch.
+    // https://tc39.es/ecma262/#sec-runtime-semantics-forinofbodyevaluation-lhs-stmt-iterator-lhskind-labelset
     for (const message of batch.messages) {
-      await settleQueueDelivery(message, env, options, waitUntil);
+      unwrapExit(await Effect.runPromiseExit(settleQueueDelivery(message, env, options, waitUntil)));
     }
   },
 };

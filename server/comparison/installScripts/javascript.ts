@@ -1,5 +1,5 @@
 import { parse, type AnyNode } from 'acorn';
-import { Effect, Match, String } from 'effect';
+import { Array, Effect, Match, Number as Num, Option, type Predicate, Schema, String } from 'effect';
 
 import type { InstallFinding } from '../../../shared/comparison/evidence/installScripts.defs';
 import {
@@ -21,103 +21,103 @@ export type ScriptSyntax = {
   reasons: string[];
 };
 
-const processCalls = {
-  exec: true,
-  execSync: true,
-  execFile: true,
-  execFileSync: true,
-  spawn: true,
-  spawnSync: true,
-  fork: true,
-};
+const isProcessCall = Schema.is(
+  Schema.Literals(['exec', 'execSync', 'execFile', 'execFileSync', 'spawn', 'spawnSync', 'fork']),
+);
 
-const networkCalls = { get: true, request: true, connect: true, createConnection: true, Socket: true, WebSocket: true };
+const isNetworkCall = Schema.is(
+  Schema.Literals(['get', 'request', 'connect', 'createConnection', 'Socket', 'WebSocket']),
+);
 
-const readCalls = { readFile: true, readFileSync: true, readdir: true, readdirSync: true, createReadStream: true };
+const isReadCall = Schema.is(
+  Schema.Literals(['readFile', 'readFileSync', 'readdir', 'readdirSync', 'createReadStream']),
+);
 
-const writeCalls = {
-  writeFile: true,
-  writeFileSync: true,
-  appendFile: true,
-  appendFileSync: true,
-  createWriteStream: true,
-  mkdir: true,
-  mkdirSync: true,
-  chmod: true,
-  chmodSync: true,
-  chown: true,
-  chownSync: true,
-  copyFile: true,
-  copyFileSync: true,
-  rename: true,
-  renameSync: true,
-  symlink: true,
-  symlinkSync: true,
-};
+const isWriteCall = Schema.is(
+  Schema.Literals([
+    'writeFile',
+    'writeFileSync',
+    'appendFile',
+    'appendFileSync',
+    'createWriteStream',
+    'mkdir',
+    'mkdirSync',
+    'chmod',
+    'chmodSync',
+    'chown',
+    'chownSync',
+    'copyFile',
+    'copyFileSync',
+    'rename',
+    'renameSync',
+    'symlink',
+    'symlinkSync',
+  ]),
+);
 
-const deleteCalls = { rm: true, rmSync: true, unlink: true, unlinkSync: true, rmdir: true, rmdirSync: true };
+const isDeleteCall = Schema.is(Schema.Literals(['rm', 'rmSync', 'unlink', 'unlinkSync', 'rmdir', 'rmdirSync']));
 
-const fileOperation = (method: string): Kind | undefined =>
-  Match.value(method).pipe(
-    Match.whenOr('open', 'openSync', (): Kind => 'file-open'),
-    Match.when(
-      (name) => Object.hasOwn(readCalls, name),
-      (): Kind => 'file-read',
-    ),
-    Match.when(
-      (name) => Object.hasOwn(writeCalls, name),
-      (): Kind => 'file-write',
-    ),
-    Match.when(
-      (name) => Object.hasOwn(deleteCalls, name),
-      (): Kind => 'file-delete',
-    ),
-    Match.orElse(() => undefined),
-  );
+const isNetworkModule: Predicate.Predicate<string> = Schema.is(
+  Schema.String.check(Schema.isPattern(/^(https?|http2|net|tls|dns|dgram)$/)),
+);
 
-const moduleOperation = (module: string, method: string): Kind | undefined =>
-  Match.value(module).pipe(
-    Match.when(
-      (name) => name === 'child_process' && Object.hasOwn(processCalls, method),
-      (): Kind => 'process',
-    ),
-    Match.when(
-      (name) => /^(https?|http2|net|tls|dns|dgram)$/.test(name) && Object.hasOwn(networkCalls, method),
-      (): Kind => 'network',
-    ),
-    Match.when(
-      (name) => /^fs(?:[/.]promises)?$/.test(name),
-      () => fileOperation(method),
-    ),
-    Match.when(
-      (name) =>
-        name === 'vm' &&
-        /^(Script|SourceTextModule|compileFunction|runInThisContext|runInNewContext|runInContext)$/.test(method),
-      (): Kind => 'dynamic-code',
-    ),
-    Match.when(
-      (name) => `${name}.${method}` === 'worker_threads.Worker' || `${name}.${method}` === 'process.dlopen',
-      (): Kind => 'process',
-    ),
-    Match.orElse(() => undefined),
-  );
+const isFileModule: Predicate.Predicate<string> = Schema.is(
+  Schema.String.check(Schema.isPattern(/^fs(?:[/.]promises)?$/)),
+);
 
-const operation = (name: string | undefined): Kind | undefined =>
-  Match.value(name).pipe(
-    Match.whenOr('global:fetch', 'global:globalThis.fetch', (): Kind => 'network'),
-    Match.whenOr('global:eval', 'global:Function', (): Kind => 'dynamic-code'),
-    Match.orElse((name) => {
-      const match = name ? /^module:(.+)[.]([^.]+)$/.exec(name) : null;
+const isVmCall: Predicate.Predicate<string> = Schema.is(
+  Schema.String.check(
+    Schema.isPattern(/^(Script|SourceTextModule|compileFunction|runInThisContext|runInNewContext|runInContext)$/),
+  ),
+);
 
-      return match ? moduleOperation(match[1] ?? '', match[2] ?? '') : undefined;
-    }),
-  );
+const isComputedTarget = Schema.is(
+  Schema.String.check(Schema.isPattern(/^(?:module:[^.]+(?:[.]promises)?|global:(?:process|globalThis))$/)),
+);
+
+const matchModule = String.match(/^module:(.+)[.]([^.]+)$/);
+
+const detailExcerpt = String.slice(0, 200);
+
+const fileOperation = Match.type<string>().pipe(
+  Match.whenOr('open', 'openSync', (): Kind => 'file-open'),
+  Match.when(isReadCall, (): Kind => 'file-read'),
+  Match.when(isWriteCall, (): Kind => 'file-write'),
+  Match.when(isDeleteCall, (): Kind => 'file-delete'),
+  Match.orElse(() => undefined),
+);
+
+const moduleOperation = Match.fn((module: string, _method: string) => module).pipe(
+  Match.when('child_process', (_value, _module, method): Kind | undefined =>
+    isProcessCall(method) ? 'process' : undefined,
+  ),
+  Match.when(isNetworkModule, (_value, _module, method): Kind | undefined =>
+    isNetworkCall(method) ? 'network' : undefined,
+  ),
+  Match.when(isFileModule, (_value, _module, method) => fileOperation(method)),
+  Match.when('vm', (_value, _module, method): Kind | undefined => (isVmCall(method) ? 'dynamic-code' : undefined)),
+  Match.when('worker_threads', (_value, _module, method): Kind | undefined =>
+    method === 'Worker' ? 'process' : undefined,
+  ),
+  Match.when('process', (_value, _module, method): Kind | undefined => (method === 'dlopen' ? 'process' : undefined)),
+  Match.orElse(() => undefined),
+);
+
+const operation = Match.type<string | undefined>().pipe(
+  Match.whenOr('global:fetch', 'global:globalThis.fetch', (): Kind => 'network'),
+  Match.whenOr('global:eval', 'global:Function', (): Kind => 'dynamic-code'),
+  Match.orElse((name) => {
+    const match = name ? Option.getOrUndefined(matchModule(name)) : undefined;
+
+    return match ? moduleOperation(match[1] ?? '', match[2] ?? '') : undefined;
+  }),
+);
 
 const sourceExcerpt = (node: AnyNode, source: string): Pick<InstallFinding, 'line' | 'endLine' | 'excerpt'> => {
   const line = node.loc?.start.line ?? 1;
-  const excerpt = String.slice(node.start, Math.min(node.end, node.start + 600))(source);
+  const excerpt = String.slice(node.start, Num.min(node.end, Num.sum(node.start, 600)))(source);
 
-  return { line, endLine: line + String.split(excerpt, '\n').length - 1, excerpt };
+  return { line, endLine: Num.subtract(Num.sum(line, Array.length(String.split(excerpt, '\n'))), 1), excerpt };
 };
 
 const addImport = (
@@ -148,12 +148,11 @@ const detectImport = Effect.fnUntraced(function* (
   }
 });
 
-const isWriteTarget = (node: AnyNode, parent: AnyNode | undefined): boolean =>
-  Match.value(parent).pipe(
-    Match.when({ type: 'AssignmentExpression' }, (value) => value.left === node),
-    Match.when({ type: 'UpdateExpression' }, (value) => value.argument === node),
-    Match.orElse(() => false),
-  );
+const isWriteTarget = Match.fn((node: AnyNode, parent: AnyNode | undefined) => parent).pipe(
+  Match.when({ type: 'AssignmentExpression' }, (value, node) => value.left === node),
+  Match.when({ type: 'UpdateExpression' }, (value, node) => value.argument === node),
+  Match.orElse(() => false),
+);
 
 const environmentRead = Effect.fnUntraced(function* (
   node: AnyNode,
@@ -186,7 +185,8 @@ const detectOperation = Effect.fnUntraced(function* (
 
   if (node.type === 'CallExpression' || node.type === 'NewExpression') {
     kind = operation(yield* reference(node.callee, scope, state));
-    detail = literal(node.arguments[0])?.slice(0, 200) ?? '';
+    const argument = literal(node.arguments[0]);
+    detail = argument === undefined ? '' : detailExcerpt(argument);
   } else if (yield* environmentRead(node, ancestors.at(-2), scope, state)) kind = 'environment';
 
   if (!kind) return;
@@ -204,7 +204,7 @@ const detectComputedMethod = Effect.fnUntraced(function* (
   const scope = state.scopes.get(node);
   const name = scope ? yield* reference(node.object, scope, state) : undefined;
 
-  if (name !== undefined && /^(?:module:[^.]+(?:[.]promises)?|global:(?:process|globalThis))$/.test(name))
+  if (name !== undefined && isComputedTarget(name))
     result.reasons.push('Function name only known when the script runs');
 });
 
@@ -225,7 +225,9 @@ export const inspectJavaScript = Effect.fnUntraced(function* (source: string): E
     yield* walkSyntax(
       program,
       Effect.fnUntraced(function* (node, ancestors) {
-        if (++count > 50_000) return yield* new SyntaxInspectionError();
+        count = Num.increment(count);
+
+        if (count > 50_000) return yield* new SyntaxInspectionError();
         yield* detectImport(node, state, result);
         yield* detectComputedMethod(node, state, result);
         yield* detectOperation(node, ancestors, state, source, result);

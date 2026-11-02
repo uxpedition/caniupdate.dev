@@ -1,4 +1,5 @@
-import { Effect, Schema, Tracer } from 'effect';
+import { Effect, Match, Number as Num, Option, Predicate, Record as RecordUtils, Schema, Tracer } from 'effect';
+import { constUndefined, identity } from 'effect/Function';
 import {
   createError,
   defineEventHandler,
@@ -20,7 +21,7 @@ import { telemetryDecimal } from '#shared/telemetry/telemetryFields';
 import { parseTraceparent, type TraceContext } from '#shared/telemetry/traceContext.defs';
 
 import { admitPublicRequest, rateLimitError } from '../../../../../request/rateLimit';
-import { readServerTelemetryConfig } from '../../../../../telemetry/runtimeConfig';
+import { readServerTelemetryConfig, type ServerTelemetryConfig } from '../../../../../telemetry/runtimeConfig';
 import { getBriefingEvidence, PackageEvidenceClientError } from '../_internals/evidenceClient';
 import { decodePackageComparisonQuery, decodePackageComparisonRouterParams } from '../_internals/request';
 import { tracedEvidenceRequest } from '../_internals/telemetry';
@@ -29,22 +30,30 @@ import { browserBriefingSocketUrl } from './_internals/socketUrl';
 
 type SubmissionFailureStatus = 'Evidence service unavailable' | 'Briefing service unavailable';
 
+const isError = Schema.is(Schema.instanceOf(Error));
+
 const isScalarString = Schema.is(Schema.String);
+
+const hasReason = Predicate.hasProperty('reason');
 
 const SUBMISSION_FAILURE_TAG = 'BriefingSubmissionError';
 
-// Every reason the service's sanitized error type carries is a lowercase token; anything else in an error's text must
-// not reach the log, whatever the error is called.
-const SANITIZED_REASON_PATTERN = /^[a-z][a-z-]*$/;
+// RPC preserves name/message, not the service class. Only lowercase reason tokens may reach diagnostics.
+const decodeSanitizedReason = Schema.decodeUnknownOption(Schema.String.check(Schema.isPattern(/^[a-z][a-z-]*$/)));
 
-const sanitizedFailureReason = (cause: unknown): string | undefined => {
-  if (!(cause instanceof Error)) return undefined;
-  // The service's class carries the reason; across the binding's RPC boundary only its name and message survive, and
-  // its message is the reason. The shape guard keeps free text — a provider body, a credential — out of the log.
-  const reason = 'reason' in cause && isScalarString(cause.reason) ? cause.reason : cause.message;
+const hasScalarReason = (cause: Error): cause is Error & { reason: string } =>
+  hasReason(cause) && isScalarString(cause.reason);
 
-  return SANITIZED_REASON_PATTERN.test(reason) ? reason : undefined;
-};
+// Membership includes inherited reasons; a non-string reason falls back to message, an invalid string does not.
+const failureReasonText = Match.type<Error>().pipe(
+  Match.when(hasScalarReason, (cause) => cause.reason),
+  Match.orElse((cause) => cause.message),
+);
+
+const sanitizedFailureReason = Match.type<unknown>().pipe(
+  Match.when(isError, (cause) => Option.getOrUndefined(decodeSanitizedReason(failureReasonText(cause)))),
+  Match.orElse(constUndefined),
+);
 
 class BriefingSubmissionFailure extends Error {
   readonly _tag = 'BriefingSubmissionFailure';
@@ -58,47 +67,69 @@ class BriefingSubmissionFailure extends Error {
   }
 }
 
-const submissionFailure = (cause: unknown): BriefingSubmissionFailure => {
-  /*
-   * RPC promises can reject with non-Errors. Record their runtime category without logging the rejected value,
-   * which may contain credentials or provider response text. This label is diagnostic only; the HTTP response
-   * stays a generic 503. Schema/Predicate checks would duplicate typeof's classification, not validate a contract.
-   */
-  // oxlint-disable-next-line rules/no-runtime-typeof -- Diagnostic type label for non-Error rejections; no decoding or narrowing.
-  const failureName = cause instanceof Error ? cause.name : typeof cause;
-  const reason = failureName === SUBMISSION_FAILURE_TAG ? sanitizedFailureReason(cause) : undefined;
+/*
+ * RPC can reject with any value. typeof supplies only its diagnostic runtime category, never its value or text.
+ * Schema checks would duplicate that category label, not decode an application contract.
+ */
+const rejectionCategory = (cause: unknown): string => {
+  // oxlint-disable-next-line rules/no-runtime-typeof -- Diagnostic category only; no value inspection or narrowing.
+  return typeof cause;
+};
 
-  return new BriefingSubmissionFailure(failureName, reason);
+const submissionFailureName = Match.type<unknown>().pipe(
+  Match.when(isError, (cause) => cause.name),
+  Match.orElse(rejectionCategory),
+);
+
+const submissionFailureReason = Match.fn(<TCause>(name: string, _cause: TCause) => name).pipe(
+  Match.when(SUBMISSION_FAILURE_TAG, (_name, _originalName, cause) => sanitizedFailureReason(cause)),
+  Match.orElse(constUndefined),
+);
+
+const submissionFailure = (cause: unknown): BriefingSubmissionFailure => {
+  const name = submissionFailureName(cause);
+
+  return new BriefingSubmissionFailure(name, submissionFailureReason(name, cause));
 };
 
 /**
- * The two answers this route may give: 200 is the stored briefing the page renders, and 202 is a job it follows on the
- * service's own socket URL — re-pointed at the host the request arrived on whenever the service advertised a loopback
- * one, since only a request knows where its browser is.
+ * Available answers retain the decoded object and never read Origin/Host. Pending answers copy only to replace
+ * eventsUrl; socket policy remains owned by browserBriefingSocketUrl.
  */
-const submissionAnswer = (event: H3Event, submission: BriefingSubmission): Response => {
-  if (submission.status === 'available') return Response.json(submission, { status: 200 });
+const submissionAnswer = Match.fn((_event: H3Event, submission: BriefingSubmission) => submission).pipe(
+  // Response.json is the Web response/serialization integration, not an application decision.
+  Match.when({ status: 'available' }, (submission) => Response.json(submission, { status: 200 })),
+  Match.orElse((submission, event) => {
+    // H3 owns header access. Preserve Origin-before-Host reads, including when no socket rewrite is needed.
+    const origin = getRequestHeader(event, 'origin');
+    const host = getRequestHeader(event, 'host');
 
-  // Which host the browser is on: the page's own Origin, or the Host it reached this route at. Both only ever move the
-  // host of the socket URL below, never the job it names.
-  const origin = getRequestHeader(event, 'origin');
-  const host = getRequestHeader(event, 'host');
-
-  return Response.json(
-    { ...submission, eventsUrl: browserBriefingSocketUrl(submission.eventsUrl, origin, host) },
-    { status: 202 },
-  );
-};
+    return Response.json(
+      { ...submission, eventsUrl: browserBriefingSocketUrl(submission.eventsUrl, origin, host) },
+      { status: 202 },
+    );
+  }),
+);
 
 type BriefingSubmissionRequest = { readonly packageName: string; readonly from: string; readonly to: string };
 
 // Decode route and query before evidence I/O so diagnostics only receive validated identity.
-const readBriefingSubmissionRequest = async (event: H3Event): Promise<BriefingSubmissionRequest> => {
-  const { packageName } = await getValidatedRouterParams(event, decodePackageComparisonRouterParams);
-  const { from, to } = await getValidatedQuery(event, decodePackageComparisonQuery);
+const readBriefingSubmissionRequest = Effect.fnUntraced(function* (
+  event: H3Event,
+): Effect.fn.Return<BriefingSubmissionRequest, unknown> {
+  // H3 owns validation errors; each Promise adapter preserves the original rejection.
+  const { packageName } = yield* Effect.tryPromise({
+    try: () => getValidatedRouterParams(event, decodePackageComparisonRouterParams),
+    catch: identity,
+  });
+
+  const { from, to } = yield* Effect.tryPromise({
+    try: () => getValidatedQuery(event, decodePackageComparisonQuery),
+    catch: identity,
+  });
 
   return { packageName, from, to };
-};
+});
 
 type AcceptedSubmissionAnnotations = {
   traceId: string;
@@ -117,131 +148,161 @@ type FailedSubmissionAnnotations = {
   parentSpanId?: string;
 };
 
-const logAcceptedSubmission = (
+// The resolved identity projection has string keys; extend the private log payload without copying it.
+const appendIdentityAnnotation = (annotations: Record<string, string | undefined>, value: string, key: string) => {
+  annotations[key] = value;
+
+  return annotations;
+};
+
+const logAcceptedSubmission = Effect.fnUntraced(function* (
   parsed: TraceContext | undefined,
   result: BriefingServiceResult,
   identityAttributes: Record<string, string>,
-) =>
-  Effect.gen(function* () {
-    const span = yield* Effect.currentSpan;
-    const generationContext = result.generationContext;
+) {
+  const span = yield* Effect.currentSpan;
+  const generationContext = result.generationContext;
 
-    if (generationContext !== undefined) {
-      yield* Effect.sync(() =>
-        span.addLinks([
-          {
-            span: Tracer.externalSpan({ ...generationContext, sampled: true }),
-            attributes: { relationship: 'shared-generation' },
-          },
-        ]),
-      );
-    }
+  if (generationContext !== undefined) {
+    yield* Effect.sync(() =>
+      span.addLinks([
+        {
+          span: Tracer.externalSpan({ ...generationContext, sampled: true }),
+          attributes: { relationship: 'shared-generation' },
+        },
+      ]),
+    );
+  }
 
-    // Optional keys are set only when present so absent fields stay absent in exported logs (not set to undefined).
-    const annotations: AcceptedSubmissionAnnotations = {
-      traceId: span.traceId,
-      spanId: span.spanId,
-      outcome: result.submission.status,
-    };
+  // Optional keys are set only when present so absent fields stay absent in exported logs (not set to undefined).
+  const annotations: AcceptedSubmissionAnnotations = {
+    traceId: span.traceId,
+    spanId: span.spanId,
+    outcome: result.submission.status,
+  };
 
-    if (parsed !== undefined) annotations.parentSpanId = parsed.spanId;
+  if (parsed !== undefined) annotations.parentSpanId = parsed.spanId;
 
-    if (generationContext !== undefined) {
-      annotations.linkedTraceId = generationContext.traceId;
-      annotations.linkedSpanId = generationContext.spanId;
-    }
+  if (generationContext !== undefined) {
+    annotations.linkedTraceId = generationContext.traceId;
+    annotations.linkedSpanId = generationContext.spanId;
+  }
 
-    Object.assign(annotations, identityAttributes);
+  RecordUtils.reduce(identityAttributes, annotations, appendIdentityAnnotation);
 
-    yield* Effect.logInfo('briefing.submission.accepted').pipe(Effect.annotateLogs(annotations));
-  });
+  yield* Effect.logInfo('briefing.submission.accepted').pipe(Effect.annotateLogs(annotations));
+});
 
-const failBriefingSubmission = (
+const submissionRefusal = Match.fn((cause: BriefingSubmissionFailure, _event: H3Event) => cause.reason).pipe(
+  Match.when('generation-rate-limited', (_reason, _cause, event) =>
+    Effect.fail(rateLimitError(event, 'generation-rate-limited')),
+  ),
+  Match.orElse((_reason, cause) => Effect.fail(createError({ statusCode: 503, statusMessage: cause.statusMessage }))),
+);
+
+const failBriefingSubmission = Effect.fnUntraced(function* (
   cause: BriefingSubmissionFailure,
   parsed: TraceContext | undefined,
   identityAttributes: Record<string, string>,
   event: H3Event,
-) =>
-  Effect.gen(function* () {
-    const span = yield* Effect.currentSpan;
+) {
+  const span = yield* Effect.currentSpan;
 
-    // Optional keys are set only when present so absent fields stay absent in exported logs (not set to undefined).
-    const annotations: FailedSubmissionAnnotations = {
-      name: cause.failureName,
+  // Optional keys are set only when present so absent fields stay absent in exported logs (not set to undefined).
+  const annotations: FailedSubmissionAnnotations = {
+    name: cause.failureName,
+    traceId: span.traceId,
+    spanId: span.spanId,
+  };
+
+  if (cause.reason !== undefined) annotations.reason = cause.reason;
+
+  if (parsed !== undefined) annotations.parentSpanId = parsed.spanId;
+  RecordUtils.reduce(identityAttributes, annotations, appendIdentityAnnotation);
+
+  yield* Effect.logError('Briefing submission failed').pipe(Effect.annotateLogs(annotations));
+
+  return yield* submissionRefusal(cause, event);
+});
+
+const evidenceSubmissionFailure = Match.type<unknown>().pipe(
+  Match.when(
+    Schema.is(Schema.instanceOf(PackageEvidenceClientError)),
+    (cause) => new BriefingSubmissionFailure(cause.name, cause.reason, 'Evidence service unavailable'),
+  ),
+  Match.orElse(identity),
+);
+
+const mapEvidenceSubmissionFailure = Effect.mapError(evidenceSubmissionFailure);
+
+const readResolvedBriefingEvidence = Effect.fnUntraced(function* (event: H3Event, request: BriefingSubmissionRequest) {
+  const evidence = yield* tracedEvidenceRequest('briefing', (context) =>
+    getBriefingEvidence(event.context.cloudflare?.env?.PACKAGE_EVIDENCE, request, context),
+  ).pipe(mapEvidenceSubmissionFailure);
+
+  const identityAttributes = comparisonTelemetryAttributes(evidence);
+  yield* Effect.annotateCurrentSpan(identityAttributes);
+
+  return { evidence, identityAttributes };
+});
+
+const logBriefingRequestRejection = Effect.fnUntraced(function* (started: number) {
+  const span = yield* Effect.currentSpan;
+  yield* Effect.logWarning('comparison.request.rejected').pipe(
+    Effect.annotateLogs({
       traceId: span.traceId,
       spanId: span.spanId,
-    };
+      operation: 'briefing',
+      outcome: 'failure',
+      reason: 'invalid-input',
+      statusClass: '4xx',
+      durationMs: telemetryDecimal(Num.subtract(Date.now(), started)),
+    }),
+  );
+});
 
-    if (cause.reason !== undefined) annotations.reason = cause.reason;
+const submissionSpanOptions = Match.type<TraceContext | undefined>().pipe(
+  Match.withReturnType<Tracer.SpanOptions>(),
+  Match.when(undefined, () => ({ kind: 'server', root: true })),
+  Match.orElse((context) => ({
+    kind: 'server',
+    parent: Tracer.externalSpan({ traceId: context.traceId, spanId: context.spanId, sampled: true }),
+  })),
+);
 
-    if (parsed !== undefined) annotations.parentSpanId = parsed.spanId;
-    Object.assign(annotations, identityAttributes);
+const submissionTelemetryOptions = Match.type<ServerTelemetryConfig>().pipe(
+  Match.when({ enabled: true }, (telemetry) => ({
+    serviceName: 'can-i-update-nuxt',
+    endpoint: telemetry.endpoint,
+    headers: telemetry.headers,
+  })),
+  Match.orElse(() => ({ serviceName: 'can-i-update-nuxt' })),
+);
 
-    yield* Effect.logError('Briefing submission failed').pipe(Effect.annotateLogs(annotations));
+const isSubmissionFailure = Schema.is(Schema.instanceOf(BriefingSubmissionFailure));
 
-    if (cause.reason === 'generation-rate-limited') {
-      return yield* Effect.fail(rateLimitError(event, 'generation-rate-limited'));
-    }
-
-    return yield* Effect.fail(createError({ statusCode: 503, statusMessage: cause.statusMessage }));
-  });
-
-const readResolvedBriefingEvidence = (event: H3Event, request: BriefingSubmissionRequest) =>
-  Effect.gen(function* () {
-    const evidence = yield* tracedEvidenceRequest('briefing', (context) =>
-      getBriefingEvidence(event.context.cloudflare?.env?.PACKAGE_EVIDENCE, request, context),
-    ).pipe(
-      Effect.mapError((cause) =>
-        cause instanceof PackageEvidenceClientError
-          ? new BriefingSubmissionFailure(cause.name, cause.reason, 'Evidence service unavailable')
-          : cause,
-      ),
-    );
-
-    const identityAttributes = comparisonTelemetryAttributes(evidence);
-    yield* Effect.annotateCurrentSpan(identityAttributes);
-
-    return { evidence, identityAttributes };
-  });
-
-const logBriefingRequestRejection = (started: number) =>
-  Effect.gen(function* () {
-    const span = yield* Effect.currentSpan;
-    yield* Effect.logWarning('comparison.request.rejected').pipe(
-      Effect.annotateLogs({
-        traceId: span.traceId,
-        spanId: span.spanId,
-        operation: 'briefing',
-        outcome: 'failure',
-        reason: 'invalid-input',
-        statusClass: '4xx',
-        durationMs: telemetryDecimal(Date.now() - started),
-      }),
-    );
-  });
+// Keep the ingress owner's memoized caller. Only a nullish caller invokes admission; no counters move here.
+const admittedCaller = Match.fn((event: H3Event) => event.context.rateLimitCaller).pipe(
+  Match.when(Predicate.isNotNullish, (caller) => caller),
+  Match.orElse((_caller, event) => admitPublicRequest(event)),
+);
 
 const createBriefingSubmissionProgram = (event: H3Event, parsed: TraceContext | undefined) => {
   const started = Date.now();
   let identityAttributes: Record<string, string> = {};
 
-  const parent =
-    parsed === undefined
-      ? undefined
-      : Tracer.externalSpan({ traceId: parsed.traceId, spanId: parsed.spanId, sampled: true });
-
-  const spanOptions =
-    parent === undefined ? { kind: 'server' as const, root: true } : { kind: 'server' as const, parent };
+  const spanOptions = submissionSpanOptions(parsed);
 
   return Effect.gen(function* () {
     const caller = yield* Effect.tryPromise({
-      try: async () => event.context.rateLimitCaller ?? (await admitPublicRequest(event)),
-      catch: (cause) => cause,
+      // The native ingress Promise is adapted once; synchronous header/context faults remain typed rejections.
+      try: async () => admittedCaller(event),
+      catch: identity,
     });
 
-    const request = yield* Effect.tryPromise({
-      try: () => readBriefingSubmissionRequest(event),
-      catch: (cause) => cause,
-    }).pipe(Effect.tapError(() => logBriefingRequestRejection(started)));
+    const request = yield* readBriefingSubmissionRequest(event).pipe(
+      Effect.tapError(() => logBriefingRequestRejection(started)),
+    );
 
     const resolved = yield* readResolvedBriefingEvidence(event, request);
     identityAttributes = resolved.identityAttributes;
@@ -261,10 +322,7 @@ const createBriefingSubmissionProgram = (event: H3Event, parsed: TraceContext | 
 
     return submissionAnswer(event, result.submission);
   }).pipe(
-    Effect.catchIf(
-      (cause): cause is BriefingSubmissionFailure => cause instanceof BriefingSubmissionFailure,
-      (cause) => failBriefingSubmission(cause, parsed, identityAttributes, event),
-    ),
+    Effect.catchIf(isSubmissionFailure, (cause) => failBriefingSubmission(cause, parsed, identityAttributes, event)),
     Effect.withSpan('briefing.submit', spanOptions),
   );
 };
@@ -274,13 +332,7 @@ const handleBriefingSubmission = async (event: H3Event) => {
   const program = createBriefingSubmissionProgram(event, parsed);
   const telemetry = readServerTelemetryConfig(event);
 
-  return runWithTelemetry(
-    program,
-    telemetry.enabled
-      ? { serviceName: 'can-i-update-nuxt', endpoint: telemetry.endpoint, headers: telemetry.headers }
-      : { serviceName: 'can-i-update-nuxt' },
-    telemetryWaitUntil(event.context),
-  );
+  return runWithTelemetry(program, submissionTelemetryOptions(telemetry), telemetryWaitUntil(event.context));
 };
 
 export default defineEventHandler((event) => handleBriefingSubmission(event));

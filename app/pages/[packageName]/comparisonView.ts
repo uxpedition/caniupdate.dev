@@ -1,4 +1,13 @@
-import type { Schema } from 'effect';
+import {
+  Array as Arr,
+  Boolean as Bool,
+  Function as Fn,
+  Match,
+  Number as Num,
+  Option,
+  Predicate,
+  String as Str,
+} from 'effect';
 
 import type {
   DeclarationComparison,
@@ -10,6 +19,15 @@ import type {
 } from '#shared/comparison/comparison.defs';
 
 import { citationAnchorId } from './comparisonCitations';
+import {
+  formatEntries,
+  formatJson,
+  formatModule,
+  formatPeers,
+  formatRequirements,
+  formatScripts,
+  formatTypes,
+} from './comparisonDeclarationValues';
 
 export type ComparisonRow = {
   id: string;
@@ -22,104 +40,78 @@ export type ComparisonRow = {
   explanation: string;
 };
 
-const EMPTY_VALUE = 'None declared';
+// Intl and toFixed retain native en-US rounding, signs and non-finite formatting.
+const number = new Intl.NumberFormat('en-US');
 
-const formatNumber = (value: number): string => new Intl.NumberFormat('en-US').format(value);
+const formatNumber = (value: number): string => number.format(value);
 
-const formatBytes = (value: number | null): string => (value === null ? 'Unavailable' : `${formatNumber(value)} bytes`);
+const engineLabel = Match.type<string | null | undefined>().pipe(
+  Match.whenOr(null, undefined, () => 'Not declared'),
+  Match.orElse(Fn.identity<string>),
+);
 
-// Manifest `exports` and `typesVersions` are the registry's JSON values, parsed by `Schema.Json`.
-const formatJson = (value: Schema.Json | undefined): string => {
-  if (value === null || value === undefined) return 'Not declared';
+const formatBytes = Match.type<number | null>().pipe(
+  Match.when(null, () => 'Unavailable'),
+  Match.orElse((value) => `${formatNumber(value)} bytes`),
+);
 
-  return JSON.stringify(value, null, 2);
-};
+const joinLines = Arr.join('\n');
 
-const formatEntries = (entries: readonly string[]): string => (entries.length === 0 ? EMPTY_VALUE : entries.join('\n'));
+const joinReasons = Arr.join('; ');
 
-const formatRequirements = (version: DeclaredPackageVersion): string => {
-  const requirements = new Map<string, string>();
+const advisoryCount = Match.type<number | null>().pipe(
+  Match.when(null, () => 'count unavailable'),
+  Match.when(1, () => '1 advisory'),
+  Match.orElse((count) => `${count} advisories`),
+);
 
-  for (const [name, range] of Object.entries(version.dependencies)) requirements.set(name, range);
+const formatAdvisories = (version: MeasuredPackageVersion): string =>
+  `${advisoryCount(version.vulnerabilities.count)} · coverage ${version.vulnerabilities.status}`;
 
-  for (const [name, range] of Object.entries(version.optionalDependencies))
-    requirements.set(name, `${range} · optional`);
+const changelogLabel = Match.type<number>().pipe(
+  Match.when(0, () => 'no shipped changelog'),
+  Match.orElse(() => 'shipped changelog'),
+);
 
-  return formatEntries(
-    [...requirements.entries()]
-      .sort(([left], [right]) => left.localeCompare(right))
-      .map(([name, range]) => `${name}: ${range}`),
-  );
-};
+const formatTarball = (version: MeasuredPackageVersion): string =>
+  `${version.tarball.status} · ${formatNumber(version.tarball.fileCount)} files · ${changelogLabel(version.tarball.changelogCount)}`;
 
-const formatPeers = (version: DeclaredPackageVersion): string => {
-  const optionalPeers = new Set(version.optionalPeers);
+const isPositive = Num.isGreaterThan(0);
 
-  return formatEntries(
-    Object.entries(version.peerDependencies)
-      .sort(([left], [right]) => left.localeCompare(right))
-      .map(([name, range]) => `${name}: ${range}${optionalPeers.has(name) ? ' · optional' : ''}`),
-  );
-};
+const isNonzero = Predicate.not((value: number | null) => Predicate.isNumber(value) && Num.Equivalence(value, 0));
 
-const formatModule = (version: DeclaredPackageVersion): string => {
-  const values = Object.entries({
-    type: version.moduleFormat.type,
-    main: version.moduleFormat.main,
-    module: version.moduleFormat.module,
-  })
-    .filter((entry): entry is [string, string] => entry[1] !== undefined)
-    .map(([name, value]) => `${name}: ${value}`);
+const isDefined = Predicate.isNotUndefined;
 
-  return formatEntries(values);
-};
+const positiveSign = Match.type<number>().pipe(
+  Match.when(isPositive, () => '+'),
+  Match.orElse(() => ''),
+);
 
-const formatTypes = (version: DeclaredPackageVersion): string => {
-  const values: string[] = [];
+const percentLabel = Match.type<number | null>().pipe(
+  Match.when(null, () => ''),
+  Match.orElse((percent) => ` (${positiveSign(percent)}${percent.toFixed(1)}%)`),
+);
 
-  if (version.moduleFormat.types !== undefined) values.push(`types: ${version.moduleFormat.types}`);
+const missingDelta = Match.type<SizeComparison>().pipe(
+  Match.when(
+    Predicate.or(
+      (size: SizeComparison) => Predicate.isNull(size.from),
+      (size) => Predicate.isNull(size.to),
+    ),
+    () => 'A size comparison needs a measurement for both versions.',
+  ),
+  Match.orElse(
+    () =>
+      'Bundlephobia omitted dependencies from at least one build. The size difference would not be a like-for-like comparison.',
+  ),
+);
 
-  if (version.moduleFormat.typings !== undefined) values.push(`typings: ${version.moduleFormat.typings}`);
-
-  if (version.moduleFormat.typesVersions !== undefined)
-    values.push(`typesVersions:\n${formatJson(version.moduleFormat.typesVersions)}`);
-
-  return formatEntries(values);
-};
-
-const formatScripts = (version: DeclaredPackageVersion): string =>
-  formatEntries(
-    Object.entries(version.installScriptCommands)
-      .sort(([left], [right]) => left.localeCompare(right))
-      .map(([name, command]) => `${name}: ${command}`),
-  );
-
-const formatAdvisories = (version: MeasuredPackageVersion): string => {
-  const { status, count } = version.vulnerabilities;
-  const countLabel = count === null ? 'count unavailable' : `${count} ${count === 1 ? 'advisory' : 'advisories'}`;
-
-  return `${countLabel} · coverage ${status}`;
-};
-
-const formatTarball = (version: MeasuredPackageVersion): string => {
-  const changelogLabel = version.tarball.changelogCount === 0 ? 'no shipped changelog' : 'shipped changelog';
-
-  return `${version.tarball.status} · ${formatNumber(version.tarball.fileCount)} files · ${changelogLabel}`;
-};
-
-const formatDelta = (size: SizeComparison): string => {
-  if (size.delta === null) {
-    if (size.from === null || size.to === null) return 'A size comparison needs a measurement for both versions.';
-
-    return 'Bundlephobia omitted dependencies from at least one build. The size difference would not be a like-for-like comparison.';
-  }
-
-  const sign = size.delta > 0 ? '+' : '';
-  const percentage = size.percent === null ? '' : ` (${size.percent > 0 ? '+' : ''}${size.percent.toFixed(1)}%)`;
-  const reasons = size.reasons.length === 0 ? '' : ` · ${size.reasons.join('; ')}`;
-
-  return `${sign}${formatNumber(size.delta)} bytes${percentage}${reasons}`;
-};
+const formatDelta = (size: SizeComparison): string =>
+  Option.match(Option.fromNullOr(size.delta), {
+    onNone: () => missingDelta(size),
+    onSome: (delta) =>
+      `${positiveSign(delta)}${formatNumber(delta)} bytes${percentLabel(size.percent)}${Arr.isReadonlyArrayEmpty(size.reasons) ? '' : ` · ${joinReasons(size.reasons)}`}`,
+  });
 
 const rowExplanations = {
   'comparison.dependencies':
@@ -178,8 +170,8 @@ const packageDeclarationRows = (
     'Dependencies',
     formatRequirements(from),
     formatRequirements(to),
-    comparison.dependencies.length > 0,
-    comparison.dependencies.length > 0
+    Arr.isReadonlyArrayNonEmpty(comparison.dependencies),
+    Arr.isReadonlyArrayNonEmpty(comparison.dependencies)
       ? `${comparison.dependencies.length} declaration changes`
       : 'No declaration changes',
   ),
@@ -188,14 +180,16 @@ const packageDeclarationRows = (
     'Peer dependencies',
     formatPeers(from),
     formatPeers(to),
-    comparison.peers.length > 0,
-    comparison.peers.length > 0 ? `${comparison.peers.length} declaration changes` : 'No declaration changes',
+    Arr.isReadonlyArrayNonEmpty(comparison.peers),
+    Arr.isReadonlyArrayNonEmpty(comparison.peers)
+      ? `${comparison.peers.length} declaration changes`
+      : 'No declaration changes',
   ),
   row(
     'comparison.node',
     'Node engine',
-    from.engines.node ?? 'Not declared',
-    to.engines.node ?? 'Not declared',
+    engineLabel(from.engines.node),
+    engineLabel(to.engines.node),
     comparison.node.changed,
   ),
 ];
@@ -223,8 +217,8 @@ const moduleDeclarationRows = (
   row(
     'comparison.licenses',
     'Licenses',
-    formatEntries([...from.licenses]),
-    formatEntries([...to.licenses]),
+    formatEntries(from.licenses),
+    formatEntries(to.licenses),
     comparison.licenses.changed,
   ),
   row(
@@ -232,8 +226,8 @@ const moduleDeclarationRows = (
     'Install scripts',
     formatScripts(from),
     formatScripts(to),
-    comparison.installScripts.length > 0,
-    comparison.installScripts.length > 0
+    Arr.isReadonlyArrayNonEmpty(comparison.installScripts),
+    Arr.isReadonlyArrayNonEmpty(comparison.installScripts)
       ? `${comparison.installScripts.length} script changes`
       : 'No lifecycle scripts',
   ),
@@ -248,13 +242,22 @@ const declarationRows = (
   ...moduleDeclarationRows(from, to, comparison),
 ];
 
+const nonemptyDependencies = Option.filter(Arr.isReadonlyArrayNonEmpty<string>);
+
+const isAvailableBundle = (
+  build: MeasuredPackageVersion['bundleSize'],
+): build is Extract<MeasuredPackageVersion['bundleSize'], { status: 'available' }> =>
+  Str.Equivalence(build.status, 'available');
+
 const formatBundleSize = (bytes: number | null, version: MeasuredPackageVersion): string => {
   const build = version.bundleSize;
-  const omitted = build.status === 'available' ? build.ignoredMissingDependencies : undefined;
+  const omitted = isAvailableBundle(build) ? build.ignoredMissingDependencies : undefined;
 
-  return omitted?.length
-    ? `${formatBytes(bytes)}\nIncomplete estimate. Bundlephobia omitted:\n${omitted.join('\n')}`
-    : formatBytes(bytes);
+  return Option.match(nonemptyDependencies(Option.fromUndefinedOr(omitted)), {
+    onNone: () => formatBytes(bytes),
+    onSome: (dependencies) =>
+      `${formatBytes(bytes)}\nIncomplete estimate. Bundlephobia omitted:\n${joinLines(dependencies)}`,
+  });
 };
 
 export const MEASUREMENT_SOURCE_IDS: readonly string[] = [
@@ -269,6 +272,10 @@ export const MEASURING_VALUE = 'Measuring…';
 
 export const MEASUREMENTS_UNAVAILABLE_VALUE = 'Unavailable';
 
+const pendingMeasurement = () => MEASURING_VALUE;
+
+const emptyDetail = () => '';
+
 const measured = (
   measurements: PackageMeasurementsResponse | undefined,
   measurementsUnavailable: boolean,
@@ -276,18 +283,59 @@ const measured = (
 ) =>
   measurementsUnavailable
     ? MEASUREMENTS_UNAVAILABLE_VALUE
-    : measurements === undefined
-      ? MEASURING_VALUE
-      : read(measurements);
+    : Option.match(Option.fromUndefinedOr(measurements), {
+        onNone: pendingMeasurement,
+        onSome: read,
+      });
 
 const measurementChanged = (measurementsUnavailable: boolean, changed: boolean): boolean =>
-  !measurementsUnavailable && changed;
+  Bool.and(Bool.not(measurementsUnavailable), changed);
 
 const measurementDetail = (
   measurements: PackageMeasurementsResponse | undefined,
   measurementsUnavailable: boolean,
   read: (value: PackageMeasurementsResponse) => string,
-): string => (measurementsUnavailable || measurements === undefined ? '' : read(measurements));
+): string =>
+  measurementsUnavailable
+    ? ''
+    : Option.match(Option.fromUndefinedOr(measurements), {
+        onNone: emptyDetail,
+        onSome: read,
+      });
+
+const unpackedFrom = (value: PackageMeasurementsResponse) => formatBytes(value.comparison.sizes.unpacked.from);
+
+const unpackedTo = (value: PackageMeasurementsResponse) => formatBytes(value.comparison.sizes.unpacked.to);
+
+const unpackedDetail = (value: PackageMeasurementsResponse) => formatDelta(value.comparison.sizes.unpacked);
+
+const minifiedFrom = (value: PackageMeasurementsResponse) =>
+  formatBundleSize(value.comparison.sizes.bundle.minified.from, value.from);
+
+const minifiedTo = (value: PackageMeasurementsResponse) =>
+  formatBundleSize(value.comparison.sizes.bundle.minified.to, value.to);
+
+const minifiedDetail = (value: PackageMeasurementsResponse) =>
+  `${formatDelta(value.comparison.sizes.bundle.minified)} · provider estimate`;
+
+const gzipFrom = (value: PackageMeasurementsResponse) =>
+  formatBundleSize(value.comparison.sizes.bundle.gzip.from, value.from);
+
+const gzipTo = (value: PackageMeasurementsResponse) =>
+  formatBundleSize(value.comparison.sizes.bundle.gzip.to, value.to);
+
+const gzipDetail = (value: PackageMeasurementsResponse) =>
+  `${formatDelta(value.comparison.sizes.bundle.gzip)} · provider estimate`;
+
+const advisoriesFrom = (value: PackageMeasurementsResponse) => formatAdvisories(value.from);
+
+const advisoriesTo = (value: PackageMeasurementsResponse) => formatAdvisories(value.to);
+
+const advisoryDetail = (value: PackageMeasurementsResponse) => `Coverage ${value.comparison.advisories.status}`;
+
+const tarballFrom = (value: PackageMeasurementsResponse) => formatTarball(value.from);
+
+const tarballTo = (value: PackageMeasurementsResponse) => formatTarball(value.to);
 
 const sizesUnpackedRow = (
   measurements: PackageMeasurementsResponse | undefined,
@@ -298,10 +346,10 @@ const sizesUnpackedRow = (
   return row(
     'comparison.sizes-unpacked',
     'Unpacked package size',
-    measured(measurements, measurementsUnavailable, (value) => formatBytes(value.comparison.sizes.unpacked.from)),
-    measured(measurements, measurementsUnavailable, (value) => formatBytes(value.comparison.sizes.unpacked.to)),
-    measurementChanged(measurementsUnavailable, sizes !== undefined && sizes.unpacked.delta !== 0),
-    measurementDetail(measurements, measurementsUnavailable, (value) => formatDelta(value.comparison.sizes.unpacked)),
+    measured(measurements, measurementsUnavailable, unpackedFrom),
+    measured(measurements, measurementsUnavailable, unpackedTo),
+    measurementChanged(measurementsUnavailable, isDefined(sizes) && isNonzero(sizes.unpacked.delta)),
+    measurementDetail(measurements, measurementsUnavailable, unpackedDetail),
   );
 };
 
@@ -314,18 +362,10 @@ const sizesMinifiedRow = (
   return row(
     'comparison.sizes-minified',
     'Estimated minified bundle',
-    measured(measurements, measurementsUnavailable, (value) =>
-      formatBundleSize(value.comparison.sizes.bundle.minified.from, value.from),
-    ),
-    measured(measurements, measurementsUnavailable, (value) =>
-      formatBundleSize(value.comparison.sizes.bundle.minified.to, value.to),
-    ),
-    measurementChanged(measurementsUnavailable, sizes !== undefined && sizes.bundle.minified.delta !== 0),
-    measurementDetail(
-      measurements,
-      measurementsUnavailable,
-      (value) => `${formatDelta(value.comparison.sizes.bundle.minified)} · provider estimate`,
-    ),
+    measured(measurements, measurementsUnavailable, minifiedFrom),
+    measured(measurements, measurementsUnavailable, minifiedTo),
+    measurementChanged(measurementsUnavailable, isDefined(sizes) && isNonzero(sizes.bundle.minified.delta)),
+    measurementDetail(measurements, measurementsUnavailable, minifiedDetail),
   );
 };
 
@@ -338,18 +378,10 @@ const sizesGzipRow = (
   return row(
     'comparison.sizes-gzip',
     'Estimated gzip bundle',
-    measured(measurements, measurementsUnavailable, (value) =>
-      formatBundleSize(value.comparison.sizes.bundle.gzip.from, value.from),
-    ),
-    measured(measurements, measurementsUnavailable, (value) =>
-      formatBundleSize(value.comparison.sizes.bundle.gzip.to, value.to),
-    ),
-    measurementChanged(measurementsUnavailable, sizes !== undefined && sizes.bundle.gzip.delta !== 0),
-    measurementDetail(
-      measurements,
-      measurementsUnavailable,
-      (value) => `${formatDelta(value.comparison.sizes.bundle.gzip)} · provider estimate`,
-    ),
+    measured(measurements, measurementsUnavailable, gzipFrom),
+    measured(measurements, measurementsUnavailable, gzipTo),
+    measurementChanged(measurementsUnavailable, isDefined(sizes) && isNonzero(sizes.bundle.gzip.delta)),
+    measurementDetail(measurements, measurementsUnavailable, gzipDetail),
   );
 };
 
@@ -369,20 +401,16 @@ const measurementAdvisoryRow = (
   row(
     'comparison.advisories',
     'Security advisories',
-    measured(measurements, measurementsUnavailable, (value) => formatAdvisories(value.from)),
-    measured(measurements, measurementsUnavailable, (value) => formatAdvisories(value.to)),
+    measured(measurements, measurementsUnavailable, advisoriesFrom),
+    measured(measurements, measurementsUnavailable, advisoriesTo),
     measurementChanged(
       measurementsUnavailable,
-      measurements !== undefined &&
-        (measurements.comparison.advisories.fromOnly.length > 0 ||
-          measurements.comparison.advisories.toOnly.length > 0 ||
-          measurements.comparison.advisories.uncertain.length > 0),
+      isDefined(measurements) &&
+        (Arr.isReadonlyArrayNonEmpty(measurements.comparison.advisories.fromOnly) ||
+          Arr.isReadonlyArrayNonEmpty(measurements.comparison.advisories.toOnly) ||
+          Arr.isReadonlyArrayNonEmpty(measurements.comparison.advisories.uncertain)),
     ),
-    measurementDetail(measurements, measurementsUnavailable, (value) =>
-      value.comparison.advisories.status === 'available'
-        ? 'Coverage available'
-        : `Coverage ${value.comparison.advisories.status}`,
-    ),
+    measurementDetail(measurements, measurementsUnavailable, advisoryDetail),
   );
 
 const measurementTarballRow = (
@@ -392,11 +420,11 @@ const measurementTarballRow = (
   row(
     'comparison.tarball',
     'Published tarball',
-    measured(measurements, measurementsUnavailable, (value) => formatTarball(value.from)),
-    measured(measurements, measurementsUnavailable, (value) => formatTarball(value.to)),
+    measured(measurements, measurementsUnavailable, tarballFrom),
+    measured(measurements, measurementsUnavailable, tarballTo),
     measurementChanged(
       measurementsUnavailable,
-      measurements !== undefined && measurements.from.tarball.status !== measurements.to.tarball.status,
+      isDefined(measurements) && !Str.Equivalence(measurements.from.tarball.status, measurements.to.tarball.status),
     ),
   );
 
@@ -420,8 +448,17 @@ export function buildComparisonRows(
   ];
 }
 
+const emptyVersions = () => ({ from: '', to: '' });
+
+const comparisonVersions = (comparison: { from: { version: string }; to: { version: string } }) => ({
+  from: comparison.from.version,
+  to: comparison.to.version,
+});
+
+const versionOptions = { onNone: emptyVersions, onSome: comparisonVersions };
+
 export function resolvedBriefingVersions(
   comparison: { from: { version: string }; to: { version: string } } | undefined,
 ): { from: string; to: string } {
-  return comparison === undefined ? { from: '', to: '' } : { from: comparison.from.version, to: comparison.to.version };
+  return Option.match(Option.fromUndefinedOr(comparison), versionOptions);
 }

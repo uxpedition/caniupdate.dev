@@ -1,12 +1,16 @@
-import { Schema } from 'effect';
+import { Array, flow, Number, Schema, String } from 'effect';
 
 import { PackageNameSchema } from '#shared/comparison/package/package.defs';
 
+const isVersionSelector = flow(String.trim, Schema.is(Schema.String.check(Schema.isBetweenLength(1, 256))));
+
+const hasValidSelectors = Array.every<string>(isVersionSelector);
+
 const VersionPairSchema = Schema.String.check(
   Schema.makeFilter((pair) => {
-    const parts = pair.split('...');
+    const parts = String.split(pair, '...');
 
-    return parts.length === 2 && parts.every((part) => part.trim().length > 0 && part.trim().length <= 256);
+    return Number.Equivalence(Array.length(parts), 2) && hasValidSelectors(parts);
   }),
 );
 

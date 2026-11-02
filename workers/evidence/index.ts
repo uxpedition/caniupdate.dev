@@ -1,6 +1,6 @@
 import type * as Cloudflare from '@cloudflare/workers-types';
 import { DurableObject } from 'cloudflare:workers';
-import { Context, Effect, Schema, Tracer } from 'effect';
+import { Cause, Clock, Context, Effect, Match, MutableHashMap, Number, Option, Schema, String, Tracer } from 'effect';
 import { FetchHttpClient, HttpClient } from 'effect/http';
 
 import { buildBriefingEvidence } from '../../server/comparison/briefing/evidence/build';
@@ -19,7 +19,22 @@ import { comparisonTelemetryAttributes } from '../../shared/telemetry/telemetryC
 import { decodeTelemetryHeaders } from '../../shared/telemetry/telemetryConfig.defs';
 import { telemetryDecimal } from '../../shared/telemetry/telemetryFields';
 import { parseTraceparent } from '../../shared/telemetry/traceContext.defs';
-import type { TraceContext } from '../../shared/telemetry/traceContext.defs';
+import {
+  awaitCollectionPromise,
+  bestEffort,
+  type Collection,
+  type InFlightValue,
+  linkSharedCollection,
+  runCollectionPromise,
+  startSharedCollection,
+} from './_internals/collectionLifecycle';
+import {
+  declaredLengthResponse,
+  invalidEvidenceResponse,
+  invalidMetadataResponse,
+  jsonError,
+  MAX_REQUEST_BYTES,
+} from './_internals/requestErrors';
 import {
   ArchiveCapacityError,
   BoundedArchiveAdmission,
@@ -36,8 +51,6 @@ type Response = Cloudflare.Response;
 
 declare const Response: typeof Cloudflare.Response;
 
-const MAX_REQUEST_BYTES = 16 * 1024;
-
 const VERSION_MAX_LENGTH = 256;
 
 const VersionSchema = Schema.Trim.check(Schema.isMinLength(1), Schema.isMaxLength(VERSION_MAX_LENGTH));
@@ -48,7 +61,24 @@ const EvidenceRequestSchema = Schema.Struct({
   to: VersionSchema,
 });
 
-const decodeEvidenceRequest = Schema.decodeUnknownSync(EvidenceRequestSchema, { errors: 'all' });
+const decodeEvidenceRequest = Schema.decodeUnknownEffect(Schema.fromJsonString(EvidenceRequestSchema), {
+  errors: 'all',
+});
+
+const decodeMetadataRequest = Schema.decodeUnknownEffect(Schema.fromJsonString(PackageMetadataRequestSchema));
+
+const startsWithJsonContentType = String.startsWith('application/json');
+
+const isEvidencePath = Schema.is(Schema.Literals(['/measurements', '/briefing-evidence', '/metadata']));
+
+const isBelowServerError = (status: number) => !Number.Number.isNaN(status) && Number.isLessThan(status, 500);
+
+const rejectsContentType = (value: string) => !startsWithJsonContentType(String.toLowerCase(value));
+
+const hasTelemetryEndpoint = (
+  env: EvidenceEnv,
+): env is EvidenceEnv & { readonly OTEL_EXPORTER_OTLP_ENDPOINT: string } =>
+  env.OTEL_EXPORTER_OTLP_ENDPOINT !== undefined;
 
 const textEncoder = new TextEncoder();
 
@@ -73,8 +103,6 @@ const MAX_PENDING_EVIDENCE_REQUESTS = 16;
 
 const requestAdmission = new BoundedResponseAdmission(MAX_PENDING_EVIDENCE_REQUESTS, 'request');
 
-type Collection = PackageMeasurementsResponse | BriefingEvidence;
-
 /** Failure classification for one request; the response status alone cannot distinguish storage from capacity. */
 type RequestFailure = { reason?: EvidenceFailureReason };
 
@@ -82,12 +110,10 @@ type EvidenceRequestOutcome =
   | { readonly outcome: 'success' }
   | { readonly outcome: 'failure'; readonly reason: EvidenceFailureReason | 'invalid-input' };
 
-type InFlightValue = { readonly pending: Promise<Collection>; readonly context: TraceContext | undefined };
-
 export class PackageEvidence extends DurableObject<EvidenceEnv> {
   readonly #cache: SqlEvidenceCache | undefined;
   readonly #services: ComparisonEvidenceServices;
-  readonly #inFlight = new Map<string, InFlightValue>();
+  readonly #inFlight = MutableHashMap.empty<string, InFlightValue>();
   readonly #storageFailure: unknown;
 
   constructor(ctx: ConstructorParameters<typeof DurableObject>[0], env: EvidenceEnv) {
@@ -113,7 +139,8 @@ export class PackageEvidence extends DurableObject<EvidenceEnv> {
   }
 
   async fetch(request: Request): Promise<Response> {
-    const started = Date.now();
+    // Workerd enters through a Promise method; capture the Effect clock before headers and telemetry lookup.
+    const started = Effect.runSync(Clock.currentTimeMillis);
     const parsed = parseTraceparent(request.headers.get('traceparent'));
     const parent = parsed === undefined ? undefined : Tracer.externalSpan({ ...parsed, sampled: true });
     const identity: Record<string, string> = {};
@@ -140,7 +167,10 @@ export class PackageEvidence extends DurableObject<EvidenceEnv> {
         : {
             outcome: 'failure',
             reason:
-              failure.reason ?? (response.status >= 400 && response.status < 500 ? 'invalid-input' : 'unexpected'),
+              failure.reason ??
+              (Number.isGreaterThanOrEqualTo(response.status, 400) && isBelowServerError(response.status)
+                ? 'invalid-input'
+                : 'unexpected'),
           };
 
       yield* bestEffort(Effect.annotateCurrentSpan(identity));
@@ -150,8 +180,9 @@ export class PackageEvidence extends DurableObject<EvidenceEnv> {
             ...identity,
             operation: 'request',
             ...outcome,
-            statusClass: `${Math.floor(response.status / 100)}xx`,
-            durationMs: telemetryDecimal(Date.now() - started),
+            // Pinned Effect has no floor operation; keep only that scalar primitive native.
+            statusClass: `${Math.floor(Number.divideUnsafe(response.status, 100))}xx`,
+            durationMs: telemetryDecimal(Number.subtract(yield* Clock.currentTimeMillis, started)),
           }),
         ),
       );
@@ -172,73 +203,92 @@ export class PackageEvidence extends DurableObject<EvidenceEnv> {
     context: Context.Context<never>,
     failure: RequestFailure,
   ): Effect.Effect<Response> {
-    return requestAdmission
-      .withPermit(
-        Effect.tryPromise({ try: () => this.#handle(request, identity, context, failure), catch: (cause) => cause }),
-      )
-      .pipe(
-        Effect.catch((cause) => {
-          failure.reason = evidenceFailureReason(cause);
+    return requestAdmission.withPermit(this.#handle(request, identity, context, failure)).pipe(
+      Effect.catch((error) => {
+        // Native adapters wrap failures once; classification and the backend response consume the original value.
+        const cause = Cause.isUnknownError(error) ? error.cause : error;
+        failure.reason = evidenceFailureReason(cause);
 
-          return Effect.succeed(backendError(cause));
-        }),
-      );
+        // A failure constructing the final backend response still escapes; do not recover it again.
+        return Effect.succeed(backendError(cause));
+      }),
+    );
   }
 
-  async #handle(
-    request: Request,
-    identity: Record<string, string>,
-    context: Context.Context<never>,
-    failure: RequestFailure,
-  ): Promise<Response> {
-    const path = new URL(request.url).pathname;
+  #handle(request: Request, identity: Record<string, string>, ctx: Context.Context<never>, failure: RequestFailure) {
+    return Effect.gen({ self: this }, function* () {
+      // Web URL/header/response operations can throw; keep their raw failures in the request's error channel.
+      const path = yield* Effect.try(() => new URL(request.url).pathname);
+      const method = yield* Effect.try(() => request.method);
 
-    if (request.method !== 'POST' || !['/measurements', '/briefing-evidence', '/metadata'].includes(path)) {
-      return jsonError('Not found', 404);
-    }
+      if (!String.Equivalence(method, 'POST') || !isEvidencePath(path)) {
+        return yield* Effect.try(() => jsonError('Not found', 404));
+      }
 
-    if (this.#storageFailure !== undefined) {
-      failure.reason = evidenceFailureReason(this.#storageFailure);
+      if (this.#storageFailure !== undefined) {
+        yield* Effect.try(() => (failure.reason = evidenceFailureReason(this.#storageFailure)));
 
-      return jsonError('Evidence storage unavailable', 503);
-    }
+        return yield* Effect.try(() => jsonError('Evidence storage unavailable', 503));
+      }
 
-    const headersError = validateEvidenceHeaders(request);
+      const headersError = yield* Effect.try(() => validateEvidenceHeaders(request));
 
-    if (headersError !== null) return headersError;
+      if (headersError !== null) return headersError;
 
-    if (path === '/metadata') return this.#metadata(request);
+      if (String.Equivalence(path, '/metadata')) return yield* this.#metadata(request);
 
-    const input = await readEvidenceInput(request);
+      const input = yield* Effect.tryPromise(() => readEvidenceInput(request));
 
-    if (input instanceof Response) return input;
-
-    return this.#collectResponse(path, input, context, identity);
+      return yield* Effect.try(() =>
+        input instanceof Response ? Effect.succeed(input) : this.#collectResponse(path, input, ctx, identity),
+      ).pipe(Effect.flatten);
+    });
   }
 
-  async #collectResponse(
+  #collectResponse(
     path: string,
     input: EvidenceRequest,
     context: Context.Context<never>,
     identity: Record<string, string>,
-  ): Promise<Response> {
-    const key = `${path}:${JSON.stringify(input)}`;
-    const load = path === '/measurements' ? this.#measurements(input) : this.#briefingEvidence(input);
-    const result = await this.#coalesce(key, load, context, identity);
-    Object.assign(identity, comparisonTelemetryAttributes(result));
+  ): Effect.Effect<Response, Cause.UnknownError> {
+    return Effect.gen({ self: this }, function* () {
+      const key = yield* Effect.try(() => `${path}:${JSON.stringify(input)}`);
 
-    return Response.json(result, { headers: { 'content-type': 'application/json; charset=utf-8' } });
+      const load = yield* Effect.try(() =>
+        String.Equivalence(path, '/measurements') ? this.#measurements(input) : this.#briefingEvidence(input),
+      );
+
+      const result = yield* Effect.tryPromise(() => this.#coalesce(key, load, context, identity));
+
+      yield* Effect.try(() => Object.assign(identity, comparisonTelemetryAttributes(result)));
+
+      return yield* Effect.try(() =>
+        Response.json(result, { headers: { 'content-type': 'application/json; charset=utf-8' } }),
+      );
+    });
   }
 
-  async #metadata(request: Request): Promise<Response> {
-    const input = await readMetadataInput(request);
+  #metadata(request: Request): Effect.Effect<Response, Cause.UnknownError> {
+    return Effect.flatMap(
+      Effect.tryPromise(() => readMetadataInput(request)),
+      (input) =>
+        Effect.try(() => {
+          if (input instanceof Response) return Effect.succeed(input);
 
-    if (input instanceof Response) return input;
+          const cache = this.#cache;
 
-    // Never bypass durable storage with a provider fallback.
-    if (this.#cache === undefined) return jsonError('Evidence storage unavailable', 503);
+          // Never bypass durable storage with a provider fallback.
+          if (cache === undefined) return Effect.succeed(jsonError('Evidence storage unavailable', 503));
 
-    return Response.json(await getCachedPackageMetadata(this.#cache, input.packageName, responseAdmission));
+          // Native call evaluation reads Response.json before starting the awaited metadata load.
+          const receiver = Response;
+          const json = receiver.json;
+
+          return Effect.tryPromise(() => getCachedPackageMetadata(cache, input.packageName, responseAdmission)).pipe(
+            Effect.flatMap((result) => Effect.try(() => json.call(receiver, result))),
+          );
+        }).pipe(Effect.flatten),
+    );
   }
 
   // Provider requests never carry the caller's traceparent; only the private evidence request is traced across services.
@@ -263,187 +313,115 @@ export class PackageEvidence extends DurableObject<EvidenceEnv> {
     context: Context.Context<never>,
     annotations: Record<string, string>,
   ): Promise<Collection> {
-    const current = this.#inFlight.get(key);
-
-    if (current !== undefined) return this.#join(current, context, annotations);
-
-    return this.#lead(key, load, context, annotations);
+    return Option.match(MutableHashMap.get(this.#inFlight, key), {
+      onNone: () => this.#lead(key, load, context, annotations),
+      onSome: (current) => this.#join(current, context, annotations),
+    });
   }
 
   // A joiner waits on the shared collection and links to its root whether that collection resolves or rejects.
-  async #join(
+  #join(
     flight: InFlightValue,
     context: Context.Context<never>,
     annotations: Record<string, string>,
   ): Promise<Collection> {
-    try {
-      return await flight.pending;
-    } finally {
-      linkSharedCollection(context, annotations, flight, 'joined');
-    }
+    return runCollectionPromise(
+      awaitCollectionPromise(() => flight.pending).pipe(
+        Effect.ensuring(linkSharedCollection(context, annotations, flight, 'joined')),
+      ),
+    );
   }
 
   // The initiator owns the in-flight entry and removes it only after the shared collection settles.
-  async #lead(
+  #lead(
     key: string,
     load: Effect.Effect<Collection, PackageEvidenceFailure>,
     context: Context.Context<never>,
     annotations: Record<string, string>,
   ): Promise<Collection> {
-    const flight = startSharedCollection(load, context);
-    this.#inFlight.set(key, flight);
+    return runCollectionPromise(
+      Effect.gen({ self: this }, function* () {
+        const flight = yield* Effect.try({
+          try: () => startSharedCollection(load, context, responseAdmission),
+          catch: (cause) => new Cause.UnknownError(cause),
+        });
 
-    try {
-      return await flight.pending;
-    } finally {
-      linkSharedCollection(context, annotations, flight);
+        MutableHashMap.set(this.#inFlight, key, flight);
 
-      if (this.#inFlight.get(key) === flight) this.#inFlight.delete(key);
-    }
-  }
-}
+        return yield* awaitCollectionPromise(() => flight.pending).pipe(
+          Effect.ensuring(
+            Effect.gen({ self: this }, function* () {
+              yield* linkSharedCollection(context, annotations, flight);
 
-/**
- * Starts the shared collection under its own independent root. The root descriptor is ephemeral: it lives only in the
- * in-flight entry until that entry settles, and joiners read it through `context` once the root span exists.
- */
-function startSharedCollection(
-  load: Effect.Effect<Collection, PackageEvidenceFailure>,
-  context: Context.Context<never>,
-): InFlightValue {
-  let sharedContext: TraceContext | undefined;
-
-  const collection = load.pipe(
-    Effect.tap((result) =>
-      bestEffort(
-        Effect.gen(function* () {
-          const identity = comparisonTelemetryAttributes(result);
-          yield* Effect.annotateCurrentSpan(identity);
-          yield* Effect.logInfo('evidence.collection.completed').pipe(
-            Effect.annotateLogs({ ...identity, operation: 'collection', outcome: 'success' }),
-          );
-        }),
-      ),
-    ),
-    Effect.tapError((cause) =>
-      bestEffort(
-        Effect.logInfo('evidence.collection.completed').pipe(
-          Effect.annotateLogs({ operation: 'collection', outcome: 'failure', reason: evidenceFailureReason(cause) }),
-        ),
-      ),
-    ),
-  );
-
-  const pending = Effect.runPromiseWith(context)(
-    Effect.gen(function* () {
-      const root = yield* Effect.currentSpan;
-      sharedContext = { traceId: root.traceId, spanId: root.spanId };
-
-      return yield* responseAdmission.withPermit(collection);
-    }).pipe(Effect.withSpan('evidence.collection', { root: true })),
-  );
-
-  return {
-    pending,
-    get context() {
-      return sharedContext;
-    },
-  };
-}
-
-// Diagnostics are best effort: a failing log or annotation never replaces a collection result or rejection.
-const bestEffort = <A, E, R>(effect: Effect.Effect<A, E, R>) => effect.pipe(Effect.catchCause(() => Effect.void));
-
-/** Link each requesting operation to the independent shared root, including failed work, without copying inputs. */
-function linkSharedCollection(
-  context: Context.Context<never>,
-  annotations: Record<string, string>,
-  flight: InFlightValue,
-  outcome?: 'joined',
-): void {
-  try {
-    const shared = flight.context;
-
-    if (shared === undefined) return;
-
-    annotations.linkedTraceId = shared.traceId;
-    annotations.linkedSpanId = shared.spanId;
-    Effect.runSyncWith(context)(
-      Effect.gen(function* () {
-        const requestSpan = yield* Effect.currentSpan;
-        requestSpan.addLinks([
-          {
-            span: Tracer.externalSpan({ ...shared, sampled: true }),
-            attributes: { relationship: 'shared-collection' },
-          },
-        ]);
-
-        if (outcome !== undefined)
-          yield* Effect.logInfo('evidence.cache.decision').pipe(
-            Effect.annotateLogs({
-              operation: 'collection',
-              outcome,
-              relationship: 'shared-collection',
-              linkedTraceId: shared.traceId,
-              linkedSpanId: shared.spanId,
+              if (Option.exists(MutableHashMap.get(this.#inFlight, key), (current) => current === flight))
+                MutableHashMap.remove(this.#inFlight, key);
             }),
-          );
+          ),
+        );
       }),
     );
-  } catch {
-    // Linking diagnostics is best effort; it cannot replace a collection result or rejection.
   }
 }
 
 function validateEvidenceHeaders(request: Request): Response | null {
-  const contentType = request.headers.get('content-type');
+  const contentType = Option.fromNullishOr(request.headers.get('content-type'));
 
-  if (contentType !== null && !contentType.toLowerCase().startsWith('application/json')) {
+  if (Option.exists(contentType, rejectsContentType)) {
     return jsonError('Expected JSON request', 415);
   }
 
-  const declaredLength = Number(request.headers.get('content-length'));
-
-  return Number.isFinite(declaredLength) && declaredLength > MAX_REQUEST_BYTES
-    ? jsonError('Request is too large', 413)
-    : null;
+  // Effect's Number constructor is globalThis.Number, retaining missing and nondecimal header coercion.
+  return declaredLengthResponse(Option.some(Number.Number(request.headers.get('content-length'))));
 }
 
 async function readEvidenceInput(request: Request): Promise<EvidenceRequest | Response> {
-  try {
-    const body = await request.text();
+  return Effect.runPromise(
+    Effect.gen(function* () {
+      // Workerd owns text decoding and UTF-8 encoding; retain their native receivers and order.
+      const body = yield* Effect.tryPromise({ try: () => request.text(), catch: (cause) => cause });
 
-    if (textEncoder.encode(body).byteLength > MAX_REQUEST_BYTES) return jsonError('Request is too large', 413);
+      const byteLength = yield* Effect.try({
+        try: () => textEncoder.encode(body).byteLength,
+        catch: (cause) => cause,
+      });
 
-    return decodeEvidenceRequest(JSON.parse(body));
-  } catch {
-    return jsonError('Invalid evidence request', 400);
-  }
+      if (Number.isGreaterThan(byteLength, MAX_REQUEST_BYTES)) return jsonError('Request is too large', 413);
+
+      return yield* decodeEvidenceRequest(body);
+    }).pipe(invalidEvidenceResponse),
+  );
 }
 
 async function readMetadataInput(request: Request) {
-  try {
-    const body = await request.text();
+  return Effect.runPromise(
+    Effect.gen(function* () {
+      const body = yield* Effect.tryPromise({ try: () => request.text(), catch: (cause) => cause });
 
-    if (textEncoder.encode(body).byteLength > MAX_REQUEST_BYTES) return jsonError('Request is too large', 413);
+      const byteLength = yield* Effect.try({
+        try: () => textEncoder.encode(body).byteLength,
+        catch: (cause) => cause,
+      });
 
-    return Schema.decodeUnknownSync(Schema.fromJsonString(PackageMetadataRequestSchema))(body);
-  } catch {
-    return jsonError('Invalid metadata request', 400);
-  }
-}
+      if (Number.isGreaterThan(byteLength, MAX_REQUEST_BYTES)) return jsonError('Request is too large', 413);
 
-function jsonError(message: string, status: number): Response {
-  return Response.json({ error: message }, { status, headers: { 'content-type': 'application/json; charset=utf-8' } });
+      return yield* decodeMetadataRequest(body);
+    }).pipe(invalidMetadataResponse),
+  );
 }
 
 // Explicit shapes keep an unset exporter endpoint absent rather than present with an undefined value.
 function telemetryConfig(env: EvidenceEnv) {
   const headers = decodeTelemetryHeaders(env.OTEL_EXPORTER_OTLP_HEADERS);
 
-  return env.OTEL_EXPORTER_OTLP_ENDPOINT === undefined
-    ? { serviceName: 'can-i-update-evidence', headers }
-    : { serviceName: 'can-i-update-evidence', endpoint: env.OTEL_EXPORTER_OTLP_ENDPOINT, headers };
+  return Match.value(env).pipe(
+    Match.when(hasTelemetryEndpoint, (configured) => ({
+      serviceName: 'can-i-update-evidence',
+      // Retain the second property read on the configured branch, including accessor behavior.
+      endpoint: configured.OTEL_EXPORTER_OTLP_ENDPOINT,
+      headers,
+    })),
+    Match.orElse(() => ({ serviceName: 'can-i-update-evidence', headers })),
+  );
 }
 
 // Emits one root diagnostic for a storage failure that happened before any request existed; it never rejects.
@@ -456,25 +434,25 @@ function reportStorageInitializeFailure(
     Effect.annotateLogs({ operation: 'initialize', outcome: 'failure', reason: evidenceFailureReason(cause) }),
   );
 
-  void runWithTelemetry(program, telemetryConfig(env), waitUntil).then(
-    () => undefined,
-    () => undefined,
-  );
+  // Evaluate the telemetry adapter first so synchronous setup failures keep their existing boundary.
+  const pending = runWithTelemetry(program, telemetryConfig(env), waitUntil);
+  Effect.runCallback(Effect.tryPromise(() => pending).pipe(Effect.ignore));
 }
 
-function backendError(cause: unknown): Response {
-  if (cause instanceof ArchiveCapacityError || cause instanceof ResponseCapacityError) {
-    return new Response(JSON.stringify({ error: 'Evidence temporarily unavailable' }), {
-      status: 503,
-      headers: {
-        'content-type': 'application/json; charset=utf-8',
-        'retry-after': '1',
-      },
-    });
-  }
-
-  return jsonError('Evidence service unavailable', 503);
-}
+const backendError = Match.type<unknown>().pipe(
+  Match.when(
+    (cause: unknown) => cause instanceof ArchiveCapacityError || cause instanceof ResponseCapacityError,
+    () =>
+      new Response(JSON.stringify({ error: 'Evidence temporarily unavailable' }), {
+        status: 503,
+        headers: {
+          'content-type': 'application/json; charset=utf-8',
+          'retry-after': '1',
+        },
+      }),
+  ),
+  Match.orElse(() => jsonError('Evidence service unavailable', 503)),
+);
 
 export default {
   fetch: () => new Response('Not Found', { status: 404 }),

@@ -21,17 +21,61 @@ The object rejects:
 
 The request-capacity check happens first, so it also covers requests that later fail validation.
 
+Effect workflows select the route, assemble responses, and load metadata. Unsupported methods or paths
+return 404 before checking storage. On a supported route, an initialization failure returns 503 before
+header validation or body reading. Metadata still requires durable storage and has no provider fallback.
+
+Native URL, header, JSON, and response failures enter the request's typed error channel. The request
+classifies each failure before constructing its sanitized backend response. If that final response
+cannot be constructed, the error escapes rather than triggering another fallback.
+
+The producer uses Effect data utilities for synchronous header checks and Effect workflows for body
+reading and schema decoding. Content-type matching is case-insensitive and checks only the
+`application/json` prefix. A missing header is accepted; an empty value is rejected. The declared
+length uses JavaScript's `Number` conversion. Only a finite value greater than 16,384 is rejected.
+
+Header checks run before the body is read. Workerd first decodes the body with `Request.text()`;
+the producer then measures the UTF-8 encoding of that text. Exactly 16,384 bytes is accepted by
+the size check. This is not a streaming limit or a measurement of the original wire bytes.
+The two body readers keep their own schemas and invalid-request messages. Their Effect workflows
+map body-reading, encoding, decoding, and size-response failures to the reader's 400 response.
+If constructing that final response fails, the original error escapes to the caller. Errors use JSON
+`{"error":"…"}` bodies with `application/json; charset=utf-8`.
+
 The paths return different data:
 
 - `/metadata` returns the parsed npm package index used by the public package-metadata API and dependency resolver. The index includes published versions, distribution tags, modification time, and the latest release's deprecation notice when present. Both provider and binding responses must pass shared schemas and match the requested package. Missing bindings and storage failures have no direct-registry fallback.
 - `/measurements` returns the browser-facing `PackageMeasurementsResponse`: provider and advisory comparisons, a tarball summary (`status`, reasons, URL, file count, and changelog count), bounded bundled-type evidence, and install-script findings and coverage for each version. It also compares observed install-file fingerprints. A tarball is the package's compressed archive. File inventories, hashes, link targets, and changelog bodies are removed. The Nuxt [measurements route](../../server/api/package/[packageName]/compare/measurements/index.get.ts) calls the binding; the [response types](../../shared/comparison/comparison.defs.ts) and [comparison page](../../app/components/comparison/ComparisonDetails.vue) use this compact result.
 - `/briefing-evidence` returns an internal evidence packet, not the tarball object or rendered browser data. `getComparisonFacts` gives the builder full archive inventories and captured changelog text. The resulting packet is limited to 48 KiB of serialized data and 64 sources. It may include selected, bounded changelog prose, but never the file inventory. See the [packet builder](../../server/comparison/briefing/evidence/build.ts), [packer](../../server/comparison/briefing/evidence/packing.ts), and [shared packet schema](../../shared/comparison/briefing/briefing.defs.ts). [Briefing](briefing.md) covers the service and display of cited sources.
 
-The client turns missing bindings, transport failures, upstream non-2xx responses, and malformed responses into a sanitized `PackageEvidenceClientError`. The public measurements handler returns a generic 503.
+The private client uses Effect to decode requests, call the binding, decode JSON responses, and check
+their identities. Its request decoder is synchronous; the three getters return Promises. Invalid comparison
+requests fail before binding selection. Metadata input validation also runs before binding selection,
+but its schema error remains distinct from the later sanitized service errors.
 
-Measurement JSON must pass the complete shared `PackageMeasurementsResponseSchema`. The client rejects extra fields, including archive inventories, and checks package identity. For exact semantic-version requests, it also checks the exact requested versions. Measurement types come from these schemas and reuse existing manifest/provider contracts.
+Missing bindings, transport failures, upstream non-2xx responses, and malformed responses become a
+sanitized `PackageEvidenceClientError`. Existing client errors retain their category and upstream status.
+Unexpected binding or response faults are transport failures for comparison requests and protocol
+failures for metadata. The public measurements handler returns a generic 503.
 
-Briefing JSON must pass the bounded packet schema and package/version checks. The client enforces the 48 KiB body limit while reading. Measurement bodies have no equivalent client-side byte cap, although inventory fields are rejected. See [client implementation](../../server/api/package/[packageName]/compare/_internals/evidenceClient.ts) and [failure tests](../../server/api/package/[packageName]/compare/_internals/evidenceClient.unit.ts).
+Measurement JSON must pass the complete shared `PackageMeasurementsResponseSchema`. The client rejects
+extra fields, including archive inventories. It checks package identity and exact semantic versions
+against the decoded, trimmed request. Briefing identity checks use the original request selectors instead;
+metadata validates but continues using the original package name for routing and response identity.
+Tags and `v`-prefixed selectors do not trigger exact-version checks. Measurement types come from these
+schemas and reuse existing manifest/provider contracts.
+
+Briefing JSON must pass the bounded packet schema and package/version checks. The private client uses Effect
+to check the declared content length and count bytes while reading, enforcing the existing 48 KiB briefing
+limit. A missing content length is accepted. Measurement and metadata bodies have no client-side byte cap;
+measurement inventory fields are still rejected.
+
+The reader keeps accepted byte chunks until completion, then copies them into one final buffer for text
+decoding. A failed read or invalid chunk triggers best-effort cancellation, followed by lock release.
+Cancellation failures do not replace the original error. A lock-release failure takes precedence over an
+earlier read or validation failure. Stream reads, cancellation, and text decoding use the Web platform APIs
+with their original receivers and default decoder behavior. See [client implementation](../../server/api/package/[packageName]/compare/_internals/evidenceClient.ts)
+and [failure tests](../../server/api/package/[packageName]/compare/_internals/evidenceClient.unit.ts).
 
 ## Manifest sharing and collection fan-out
 
@@ -44,6 +88,30 @@ Comparison licenses preserve the string or object’s `type` exactly, without co
 A declared `license` takes precedence over the legacy `licenses` array. When neither is present, the comparison
 has no declared licenses. Malformed license values still fail manifest decoding.
 
+The shared `toPackageVersion` normalizer uses synchronous Effect data utilities, without starting a runtime.
+It preserves empty license text, deprecation notices and commands. Legacy `licenses` entries with an empty
+`type` are omitted. Engine lists split at the first space; a bare engine name keeps an empty constraint,
+and the last declaration for a repeated engine wins.
+
+Optional peers follow the metadata's own-key order. Install commands follow `preinstall`, `install`, then
+`postinstall`, regardless of their order in the manifest. Optional declaration fields remain absent when
+missing; explicit JSON `null` and the order inside `exports` and `typesVersions` are preserved.
+
+Distribution fields are collected into one newly owned result, starting with `tarball`, then `integrity`,
+`unpackedSize` and `fileCount` when defined. Undefined fields remain absent, including explicitly undefined
+input values. Declared zero sizes and file counts, and empty integrity text, remain present. The manifest
+is not modified.
+
+Declaration comparisons use synchronous Effect data utilities. Equality compares JSON text without
+sorting keys, so changing conditional-export or `typesVersions` order remains a change. Missing values
+and explicit `null` remain distinct through the declaration flags, even when both displayed values are
+null. Empty strings, arrays and objects remain declared.
+
+Module fields are selected in `type`, `main`, `module` order. Type fields are selected in `types`,
+`typings`, `typesVersions` order, followed by `exports`. The type comparison includes the full export
+map only when a nested object or array contains a `types` or `types@…` condition; otherwise its export
+value is null. Each projection builds its own result without modifying the package metadata.
+
 Within a request, each manifest is fetched once and shared across declarations, measurements, and release notes. The from/to manifests resolve concurrently.
 
 - If both requested strings are exact semantic versions, OSV and Bundlephobia can start before manifests finish. Otherwise they wait and use the resolved `version` values.
@@ -54,6 +122,12 @@ Within a request, each manifest is fetched once and shared across declarations, 
 An independent provider's unavailable result does not discard another successful side or provider result.
 
 `getComparisonMeasurements` returns the page's compact results. Only the briefing pipeline calls `getComparisonFacts`, which keeps full inventories and changelog bodies and adds GitHub release/changelog data before packet construction.
+
+The collector uses synchronous Effect data utilities to classify provider availability and select public
+measurement fields. Each public version gets one newly owned result, retaining manifest-field order and
+optional-field absence. Bundled-type evidence and install analysis are added before the compact tarball
+summary. That summary keeps `status`, reasons and URL, followed by file and changelog counts. Selection
+does not modify the collected facts or copy archive inventories; those remain available to the packet builder.
 
 See [collector assembly](../../server/comparison/collect.ts), [declaration derivation](../../server/comparison/declarations/compare.ts), and [measurement derivation](../../server/comparison/measurements/compare.ts).
 
@@ -75,9 +149,13 @@ Download and gzip/tar processing have a 10-second end-to-end deadline. The decom
 
 A complete archive must have valid tar structure and trailer. Bad gzip/tar data, checksums, truncated entries/archives, exceeded limits, timeout, or download errors return `unavailable` with empty inventory/changelog lists.
 
-External Effect interruption is different: cleanup runs, then the interrupted exit propagates. It returns neither an unavailable tarball nor a usable comparison. The timeout's abort signal reaches the download and stream reader. On failure or interruption, stream/parser tasks are stopped and joined. See [tarball fetching and validation](../../server/httpDependencies/npm/tarball.ts) and [stream lifecycle](../../server/httpDependencies/npm/tarballStreaming.ts).
+External Effect interruption is different: cleanup runs, then the interrupted exit propagates. It returns neither an unavailable tarball nor a usable comparison. The timeout's abort signal reaches the download and stream reader. On failure or interruption, stream/parser tasks are stopped and joined. See the [archive workflow](../../server/httpDependencies/npm/tarball.ts) and [stream lifecycle](../../server/httpDependencies/npm/tarballStreaming.ts).
 
 Download and streaming adapters convert caught failures to `Error` before passing them to Effect's error channel. Existing Error objects keep their identity. Other rejected values are kept in `.cause`, with message `Tarball inspection failed`. The unavailable-result fallback does not expose those raw values. Interruption remains separate from typed failure.
+
+Downloads and entry reads use small native-`await` adapters inside the Effect workflow. They preserve platform object identity and avoid extra reads of a Promise's `then` property. See [download lifetime](../../server/httpDependencies/npm/tarballDownload.ts) and [entry validation](../../server/httpDependencies/npm/tarballEntries.ts).
+
+Reader cancellation completes before lock release. If cancellation fails, its error takes precedence over a read failure and lock release is skipped. A failed entry-body operation closes its iterator before reporting the original error; rejection from `next()` does not close it.
 
 Archive entries must meet all these rules:
 
@@ -97,7 +175,14 @@ Coverage includes [archive tests](../../server/httpDependencies/npm/tarball.unit
 
 For unpacked size, the comparison uses a valid nonnegative registry `dist.unpackedSize` first. Otherwise it sums regular-file sizes from an available/partial inventory. If inspection is unavailable, that fallback size is unavailable too. This measures the package archive, not an application bundle.
 
+Size calculations use synchronous Effect data composition, without starting a runtime. A declared zero
+takes precedence over archive totals. Missing measurements keep null values and ordered reasons, not zero
+deltas. A zero baseline can have a byte delta but no percentage change. Bundle estimates remain independent
+of archive availability; builds that omit dependencies keep their values but have no delta or percentage.
+
 Bundled-type evidence reuses the inspected inventory without another download. The [matcher](../../server/comparison/measurements/bundledTypes.ts) checks concrete JavaScript export targets, or `main` and `module` when `exports` is absent. It requires regular files at both the target and its adjacent declaration: `.js` → `.d.ts`, `.mjs` → `.d.mts`, or `.cjs` → `.d.cts`. It skips wildcard routes, type-only branches, and links. Conditional and fallback branches remain hints; this is not a TypeScript resolver or a full export-coverage check.
+
+The matcher uses synchronous Effect data utilities and composes directly into the collector's measured-version projection. It creates no Effect runtime and performs no provider requests. A declared `exports` value, including `null` or an empty map, prevents the `main` and `module` fallback.
 
 Each version’s [bundled-type result](../../shared/comparison/evidence/types.defs.ts) contains only inspection status and a unique matched-target count, bounded to 10,000. Available and partial inventories can supply matches; unavailable inspection has a null count. Zero matches do not establish that types are absent. The browser accepts these hints only for the exact displayed package and version pair. Declared-type ticks take precedence; archive matches keep a question-mark badge and take precedence over external `@types` hints.
 
@@ -114,6 +199,8 @@ Resolution stays inside the inspected archive and excludes dependency directorie
 Acorn parses JavaScript without executing it. Binding and scope checks distinguish known Node APIs from shadowed names. Findings describe network requests, other programs, file access, environment reads, runtime-created code, and native builds. They are code patterns, not proof that a branch or function runs during installation. The analyzer does not evaluate application logic or inspect dependencies.
 
 Analysis is a cold Effect computation: each run owns its traversal state, caches, and work budgets. Resolver helpers share that run's manifest cache and resolution budget. Shell syntax, parser failures, and resolution limits use typed failure handling to preserve incomplete coverage.
+
+The supported shell separators are `&&`, `||` and `;`. An unquoted line break is unsupported and leaves coverage incomplete. A line break inside a quoted argument remains literal text.
 
 Pure classification and ordering use Effect data utilities. Acorn's synchronous visitor is the only native execution adapter; it runs composed visitors without retaining the walker's reused ancestor array.
 
@@ -133,24 +220,43 @@ OSV supplies security advisories. The collector sends one `/v1/querybatch` reque
 
 Each HTTP call has a five-second timeout. One 30-second deadline covers the batch and all details. There are no retries or follow-up pagination requests.
 
+The query, detail-ID selection, and per-version projections use synchronous Effect data utilities inside
+the existing collection workflow. Detail IDs keep their first-seen order across batch results. Each side
+deduplicates its own matches without changing the other side's membership.
+
+Optional detail fields stay absent when omitted; empty strings and arrays remain present. Affected
+ranges include only entries for the requested npm package and are not interpreted as upgrade advice.
+
 Results preserve the difference between no findings and missing evidence:
 
 - A batch failure, including bad HTTP or schema data, makes both sides `unavailable` with `count: null`, not zero.
 - A missing batch result makes only that side unavailable. A present empty result is `available` with count zero.
-- A `next_page_token` makes that side `partial`, keeping IDs already returned.
+- A nonempty `next_page_token` makes that side `partial`, keeping IDs already returned. An empty token does not.
 - A failed or mismatched detail keeps its ID with `detailsStatus: unavailable` and makes that side partial. A clean opposite side stays intact.
-- Withdrawn details are omitted.
+- Details with a present `withdrawn` field are omitted, including an empty string.
 - If the overall 30-second deadline expires, both sides become unavailable, even if some details finished.
 
 Partial/unavailable OSV results are not saved in the mutable cache. See [OSV collection](../../server/comparison/measurements/vulnerabilities.ts), [OSV transport](../../server/httpDependencies/osv/client.ts), and [branch tests](../../server/comparison/measurements/vulnerabilities.unit.ts).
 
-Comparison groups match advisory identities and aliases. A one-sided match stays uncertain unless both sides have complete coverage. Missing evidence does not prove an advisory was fixed. See [comparison logic](../../server/comparison/measurements/compare.ts) and [result limitations](../product/meaning-and-limitations.md).
+Comparison groups use synchronous Effect data utilities without starting a runtime. IDs and aliases join
+transitively, including aliases shared through another record. Related records are not identities. Missing
+details do not remove an ID or prevent another record's known alias from matching it.
+
+The comparison sorts only its newly built group lists in place, avoiding extra copies. Caller-owned
+advisory lists and records remain unchanged.
+
+Group IDs and aliases are unique and sorted by string value. Records within each side and the groups
+themselves use locale ordering by ID. Duplicate records remain in their side's list. A group observed on
+both sides remains a match under incomplete coverage. A one-sided match stays uncertain unless both sides
+have complete coverage; missing evidence does not prove introduction or resolution. See
+[comparison logic](../../server/comparison/measurements/compare.ts) and
+[result limitations](../product/meaning-and-limitations.md).
 
 ### Bundlephobia
 
 Bundlephobia supplies bundle-size estimates. Each resolved version is requested separately, with both requests running concurrently. Each request and its response decoding share a 30-second deadline. There are no retries.
 
-Network, status, or decoding failure makes that side `unavailable`, with `size` and `gzip` null. So does a response with the wrong package name/version. The other side is kept. Successful results record the provider retrieval time and can be cached.
+Network, status, or decoding failure makes that side `unavailable`, with `size` and `gzip` null. So does a response with the wrong package name/version. The other side is kept. Successful results record the provider retrieval time using the Effect clock and can be cached.
 
 If either successful build reports ignored missing dependencies, the size comparison is partial/non-comparable. Those estimates are not treated as like-for-like.
 
@@ -160,17 +266,39 @@ See [Bundlephobia transport](../../server/httpDependencies/bundlephobia/client.t
 
 GitHub is used for complete briefing facts, not browser measurements. Both manifests' optional npm repository metadata must point to the same supported GitHub repository and directory. Unsupported hosts/types, malformed metadata, unsafe directories, or mismatched repositories/directories return unavailable release evidence without GitHub calls.
 
+Repository normalization uses synchronous Effect results and reusable schema and string operators.
+It accepts repository strings or objects with a URL, optional type, and optional package directory.
+GitHub shorthand and supported Git URLs resolve to lowercase owner and repository names. A trailing
+lowercase `.git` is removed; an uppercase `.GIT` remains part of the repository name. A username without
+a password is accepted, but passwords, query strings, fragments, and nonempty parsed ports are rejected.
+
+Directory checks reject ASCII controls, traversal, empty path segments, backslashes, URL escapes,
+query markers, and fragments. An empty directory denotes the repository root. Both manifests are
+normalized in source-then-target order before selecting a failure: source, target, repository mismatch,
+then directory mismatch. These checks finish before any GitHub request.
+
 An unsafe fallback ref (a commit or tag reference) prevents its Contents lookup. The release listing may still be needed to discover that ref. An optional GitHub token is sent as a bearer token. Redirects are not followed. Each API request has a five-second timeout and a 1 MiB response-body limit.
 
 Release listings request 100 releases per page, up to 10 pages. A failed first page fails the listing. A later failure or reaching the cap keeps collected releases but marks pagination incomplete.
 
 The collector keeps non-draft semantic-version tags in `(from, to]`: after `from`, through and including `to`. Prereleases are included. Monorepos require package-specific tags. Missing release prose or no matching tags adds a partial-evidence reason.
 
+Tag matching and release projection use synchronous Effect data utilities without starting another runtime.
+Tags may have the exact package-name prefix and one lowercase `v`; monorepos require the package-name prefix.
+Results are sorted by ascending semantic-version precedence. Ties keep their listing order, including duplicate
+versions and build-metadata variants. Sorting changes only the newly built result, not the provider's release list.
+Names stay nullable. Missing bodies become empty strings; whitespace-only bodies are retained but count as
+missing notes. Reasons keep pagination, no-match, then missing-notes order.
+
 Changelog lookup uses these rules:
 
 - A valid 40-hex npm `gitHead` pins the commit. Lookup starts alongside the release listing and does not wait for it.
-- Without `gitHead`, fallback needs a complete release listing and one safe, unambiguous tag for the exact target version. A repository-wide monorepo tag must also prove the package name/version from `package.json`.
-- At the chosen ref, one Contents API request lists the repository/package directory; this lookup is not paginated. The collector selects one file using the configured changelog/changes/history name and extension priority, then fetches its body at that ref.
+- Without `gitHead`, fallback needs a complete release listing and one safe, unambiguous tag for the exact target version. In a monorepo, package-specific tags take precedence over repository-wide tags. Ambiguous package-specific tags do not fall back to a bare tag. A repository-wide monorepo tag must prove the package name/version from `package.json` at that same ref.
+- At the chosen ref, one Contents API request lists the repository/package directory; this lookup is not paginated. Synchronous Effect selection accepts only files whose path exactly matches that directory and name. It uses the configured changelog/changes/history name and extension priority, keeps the first file when priorities tie, then fetches its body at that ref.
+
+Fallback ref checks use reusable Effect schemas and string operators. The limit is 512 UTF-16 code
+units, not bytes or Unicode characters. Controls, whitespace, unsafe Git/URL characters, traversal,
+empty or dot path segments, reflog syntax, and a trailing dot prevent the lookup.
 
 Release/changelog failures do not discard npm, OSV, bundle, or archive results. Release-note status is:
 
@@ -186,6 +314,11 @@ The [cache lifetime decision](adrs/evidence-cache-lifetimes.md) explains the fre
 
 The object supplies cache and capacity-check services to the collector; the collector has no process-global cache. Comparison evidence keys are SHA-256 digests of JSON-serialized scope inputs. The metadata index uses a versioned key containing the package name. Each package object's SQLite cache reuses that package's provider results and archive inspections across users and frontend instances.
 
+The collector reuses fixed schema guards, cacheability checks, and read-only cache options within each module.
+Each lookup still owns its Effect context, diagnostic observer, and request-specific work. Archive URL checks
+also reuse their fixed operators, while parsing each input lazily. Reuse changes neither accepted URLs nor
+cache keys, expiry, or stored values; public projections and failure objects keep their existing ownership.
+
 | Evidence             | Key inputs                                                                                                                                                      | Expiry and write rule                                         |
 | -------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------- |
 | npm metadata index   | `package-metadata-v1`, package name                                                                                                                             | 1,800,000 ms (30 minutes); schema-valid matching package only |
@@ -193,7 +326,7 @@ The object supplies cache and capacity-check services to the collector; the coll
 | OSV pair             | `comparison-evidence-v1`, package name, resolved from/to versions                                                                                               | 300,000 ms; only when both sides are `available`              |
 | Bundlephobia version | `comparison-evidence-v1`, package name, resolved version                                                                                                        | 300,000 ms; only `available`                                  |
 | GitHub release notes | `comparison-evidence-v1`, package name and both full resolved manifests                                                                                         | 300,000 ms; only `available`                                  |
-| Inspected archive    | `archive-inspector-v4-install-analysis-v4`, package name, declared scripts, and integrity policy (exact SRI string when present, otherwise SHA-1 shasum policy) | No expiry; `available` and `partial` only                     |
+| Inspected archive    | `archive-inspector-v4-install-analysis-v5`, package name, declared scripts, and integrity policy (exact SRI string when present, otherwise SHA-1 shasum policy) | No expiry; `available` and `partial` only                     |
 
 Mutable comparison evidence expires after five minutes; the package metadata index expires after thirty minutes. Expired entries are deleted on cache access. Errors and non-cacheable partial/unavailable results are not saved. Later explicit requests can retry failed refreshes.
 
@@ -205,18 +338,71 @@ This reduces duplicate evidence work. It is not a fixed spending cap, a lifetime
 
 Complete measurement responses and briefing packets are not cached. They are assembled from component caches. **Coalescing** means callers share matching work already in progress:
 
-- The DO keeps one promise per identical `(path, decoded request)`, removing it after success or failure.
+- Effect keeps one pending collection per identical `(path, decoded request)` and removes only that collection after success or failure.
 - The SQLite cache shares loads by evidence key.
 - Collector branches share request-local manifest effects.
 - Metadata requests share in-flight SQLite loads by package key. Only cache misses take a response-collection permit.
 
 Versions with matching archive content can share inspection within one package object. Unrelated request paths remain separate.
 
+The [package object](../../workers/evidence/index.ts) and cache own mutable Effect maps. Completion checks
+reference identity before removing an entry, so older work cannot remove a later owner.
+The [collection lifecycle](../../workers/evidence/_internals/collectionLifecycle.ts) links each requesting
+operation to the shared collection's independent trace root, including failed collections.
+
+The SQLite lookup uses Effect to select an existing pending load before running cleanup or reading rows.
+Each caller joining that load checks the shared value with its own schema before reporting `coalesced`.
+Hits also validate before reporting `hit`. A false predicate is corruption; a thrown predicate keeps its
+original failure. Fresh loader results are not checked again by the cache's hit predicate.
+
+A miss reports its decision before invoking the loader. The loader starts synchronously, before its
+Promise is installed in the pending map. A loader or diagnostic observer that calls the cache again
+synchronously can therefore start another miss. Completion removes only its own pending Promise, even
+if another load has replaced the entry. Failed loads release their entries so later requests can retry.
+Native `await` consumes each caller Promise without reading an own `then` accessor on a same-realm
+native Promise. Its fulfilled value enters Effect by reference, without resolving the value again
+before cacheability or writes. Population, pending cleanup, and public completion keep their separate
+native Promise resolution stages. Hit completion begins before `load` returns, without an extra await.
+
+Only the initiating caller's cacheability and TTL options control writes. A non-cacheable value is
+returned without storage; a failing cacheability check or write rejects the load. Diagnostic observer
+access and call failures cannot change values, failures, or whether the loader runs.
+
 SQLite uses the [declared `evidence_records` and `evidence_chunks` tables](../../shared/db/evidenceSchema.ts). Drizzle is the typed database layer. The cache builds its client from the full real Durable Object `ctx.storage`. Synchronous `get`/`all`/`run` queries and Drizzle transactions preserve `transactionSync` boundaries for replacement, deletion, and cleanup.
 
 The evidence schema has its own committed DO migration history. It is bundled into the Worker and applied synchronously by Drizzle when the cache is constructed. Only the initial bootstrap is safe to repeat: it preserves existing tables/data while adopting `__drizzle_migrations`. Later migrations are strict. There is no handwritten constructor DDL or DO reset. Wrangler's D1 history stays separate.
 
-Metadata and payload rows are replaced together in one synchronous transaction. JSON is split into UTF-8-safe chunks of at most 128 KiB. Reads check stored byte length, chunk count, index order, JSON decoding, metadata, and the provider's value schema. A null expiry means an archive has no expiry. Cleanup deletes expired records and chunks together.
+Metadata and payload rows are replaced together in one synchronous transaction. Chunk generation uses
+synchronous Effect data utilities. It slices JSON into at most 43,690 UTF-16 units per chunk, moving the
+boundary back one unit when it would split a surrogate pair. Each chunk stays within 128 KiB of UTF-8 data;
+ASCII text uses the same slice width rather than filling the byte limit.
+
+Before interpreting a stored record, an Effect schema checks that its chunk count is a positive safe
+integer, its byte length is a nonnegative safe integer, and its expiry is null or a signed safe integer.
+This check adds no relationship between those fields. A null expiry means an archive has no expiry.
+Cleanup deletes expired records and chunks together.
+
+Persistence sequencing and failure classification use synchronous Effect workflows. Drizzle's transaction
+callback runs each workflow to completion before returning; it cannot suspend. Cleanup keeps its key
+selection as a SQL subquery, without reading those keys into JavaScript.
+
+Writes serialize with native `JSON.stringify` before splitting chunks, computing expiry, measuring bytes,
+or starting a transaction. A root value that serializes to `undefined` is a serialization failure. A null
+TTL skips the clock; other TTL values add to the current Effect-clock timestamp without changing coercion.
+Clock failures remain separate from serialization and SQL failures.
+
+Replacement deletes old chunks, deletes the record, inserts new metadata, then inserts chunks in order.
+Deletion and cleanup also remove chunks before records. A failed statement rolls back the whole
+transaction, retaining the previous record and chunks. Existing storage and corruption errors keep their
+identity; other SQL or serialization failures retain their original cause inside the storage error.
+
+Unexpired records are reconstructed synchronously with Effect. Reads check chunk count first, then every
+chunk's index and string payload in order, then the joined text's UTF-8 byte length. Missing positions
+and non-string payloads are corruption, not values to skip or coerce. Empty chunks remain valid.
+
+Native JSON parsing preserves its original value categories and syntax-error cause. The generic cache
+does not apply a provider schema during parsing; each caller validates the resulting value with its own
+schema before accepting a hit. Corruption fails the lookup without calling the loader.
 
 Storage failures are not cache misses:
 
@@ -274,6 +460,8 @@ Collection `success` means facts were assembled. It does not mean every provider
 
 The cache bridge reports observed storage errors as `evidence.storage.failed`, using fixed initialize/read/write/delete/serialize/corruption reasons. Expired-row cleanup counts as delete. Corruption remains failure, never a miss.
 
+Evidence failures are recognized by their original error classes, not by a copied tag on another object. Recognized errors retain their identity. Other failures retain their original cause inside a collection or cache error. Effect predicates and matchers select fixed diagnostic reasons without exposing causes, stored rows or provider responses.
+
 Diagnostics exclude SQL, rows, keys, hashes, inventories, evidence, provider prose, and requested selectors. Observer exceptions cannot replace fresh, cached, or shared values/errors, or poison shared work.
 
 ## Behavior references
@@ -283,4 +471,4 @@ The related test suites are:
 - Manifests, cache keys, and provider scheduling: [collect.unit.ts](../../server/comparison/collect.unit.ts).
 - Provider outcomes: [bundleSize.unit.ts](../../server/comparison/measurements/bundleSize.unit.ts), [vulnerabilities.unit.ts](../../server/comparison/measurements/vulnerabilities.unit.ts), and [releaseNotes.unit.ts](../../server/comparison/evidence/releaseNotes.unit.ts).
 - Archive validation and limits: [tarball.unit.ts](../../server/httpDependencies/npm/tarball.unit.ts) and [tarballStreaming.unit.ts](../../server/httpDependencies/npm/tarballStreaming.unit.ts).
-- Binding p
+- Binding and install-script coverage: [analyze.unit.ts](../../server/comparison/installScripts/analyze.unit.ts).

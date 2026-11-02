@@ -1,4 +1,4 @@
-import { Option, Schema } from 'effect';
+import { Match, Option, Schema } from 'effect';
 
 /** Private, transient admission identity. Never include it in evidence, durable jobs, or diagnostics. */
 export const RateLimitCallerSchema = Schema.Struct({
@@ -27,6 +27,15 @@ const decodeErrorResponse = Schema.decodeUnknownOption(ErrorResponseSchema);
 
 const decodeFetchError = Schema.decodeUnknownOption(Schema.Struct({ data: ErrorResponseSchema }));
 
+const messageForRateLimitCode = Match.type<RateLimitResponse['code']>().pipe(
+  Match.when(
+    'generation-rate-limited',
+    () =>
+      'Too many new AI briefings from this network. Wait about a minute, then retry. Package facts remain available.',
+  ),
+  Match.orElse(() => 'Too many requests from this network. Wait about a minute, then retry.'),
+);
+
 export const rateLimitMessage = (cause: unknown): string | undefined => {
   // ofetch retains the sanitized H3 response body under `data`.
   const envelope = Option.getOrUndefined(decodeFetchError(cause));
@@ -34,7 +43,5 @@ export const rateLimitMessage = (cause: unknown): string | undefined => {
 
   if (direct === undefined) return undefined;
 
-  return direct.data.code === 'generation-rate-limited'
-    ? 'Too many new AI briefings from this network. Wait about a minute, then retry. Package facts remain available.'
-    : 'Too many requests from this network. Wait about a minute, then retry.';
+  return messageForRateLimitCode(direct.data.code);
 };

@@ -13,6 +13,7 @@ describe('briefing allowed origins', () => {
       ['http://localhost:5173', PAGE],
     ],
     ['a list whose commas carry spaces', ` http://localhost:5173 , ${PAGE} `, ['http://localhost:5173', PAGE]],
+    ['repeated exact Origins', ` ${PAGE},,${PAGE}, https://EXAMPLE.test/ `, [PAGE, PAGE, 'https://EXAMPLE.test/']],
     ['an unset value', undefined, []],
     ['an empty value', '', []],
     ['nothing but separators', ' , , ', []],

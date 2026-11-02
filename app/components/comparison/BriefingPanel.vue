@@ -1,10 +1,11 @@
 <script setup lang="ts">
 import { computed } from 'vue';
 
-import type { BriefingUnavailableReason, PackageBriefing } from '#shared/comparison/briefing/briefing.defs';
+import type { PackageBriefing } from '#shared/comparison/briefing/briefing.defs';
 import { rateLimitMessage } from '#shared/request/rateLimit.defs';
 import type { BriefingStatus } from '~/composables/briefingSubscription';
-import { citationAnchorId } from '~/pages/[packageName]/comparisonCitations';
+
+import { briefingBullets, pendingBriefingMessage, unavailableBriefingMessages } from './briefingPresentation';
 
 const props = defineProps<{
   briefing: PackageBriefing | undefined;
@@ -17,35 +18,9 @@ const emit = defineEmits<{ retry: [] }>();
 
 const limitedMessage = computed(() => rateLimitMessage(props.error));
 
-const pendingMessages: Record<BriefingStatus, string> = {
-  queued: 'Queued for generation. Package facts are available independently.',
-  running: 'Generating the briefing. Package facts are available independently.',
-};
+const pendingMessage = computed(() => pendingBriefingMessage(props.status));
 
-const pendingMessage = computed(() =>
-  props.status === undefined
-    ? 'Generating the briefing. Package facts are available independently.'
-    : pendingMessages[props.status],
-);
-
-const unavailableMessages: Record<BriefingUnavailableReason, string> = {
-  'not-configured': 'AI briefing is not configured for this environment.',
-  'invalid-config': 'AI briefing configuration is invalid.',
-  'provider-error': 'The AI provider could not generate a briefing.',
-  'cache-error': 'The saved AI briefing could not be read or written.',
-  timeout: 'The AI briefing took too long to complete.',
-  'invalid-response': 'The AI provider returned an unusable response.',
-};
-
-/** The cited source, resolved against the briefing's own packet-ordered sources. */
-const citationFor = (number: number) => {
-  const briefing = props.briefing;
-
-  if (briefing?.status !== 'available') return undefined;
-  const source = briefing.sources.find((candidate) => candidate.number === number);
-
-  return source === undefined ? undefined : { anchorId: citationAnchorId(source.id), label: source.label };
-};
+const bullets = computed(() => briefingBullets(props.briefing));
 </script>
 
 <template>
@@ -61,25 +36,24 @@ const citationFor = (number: number) => {
       class="py-4 text-xs leading-[1.7] text-muted-foreground"
       role="status"
     >
-      {{ unavailableMessages[props.briefing.reason] }} Package facts remain available.
+      {{ unavailableBriefingMessages[props.briefing.reason] }} Package facts remain available.
     </p>
     <ol v-else-if="props.briefing?.status === 'available'" class="list-none p-0">
-      <li v-for="(bullet, index) in props.briefing.bullets" :key="index" class="py-2.5">
+      <li v-for="({ bullet, citations }, index) in bullets" :key="index" class="py-2.5">
         <div class="mb-1.5 flex gap-2 font-mono text-[0.65rem] leading-[1.5] text-muted-foreground">
           <span>{{ bullet.kind }}</span
           ><span class="border-l border-border pl-2">{{ bullet.basis }}</span>
         </div>
         <p class="text-sm leading-[1.8] wrap-anywhere">{{ bullet.text }}</p>
         <div class="flex flex-wrap gap-2 font-mono text-xs leading-[1.5]">
-          <template v-for="number in bullet.evidenceNumbers" :key="number">
-            <a
-              v-if="citationFor(number)"
-              :href="`#${citationFor(number)?.anchorId}`"
-              :aria-label="`Jump to ${citationFor(number)?.label}`"
-              class="text-primary underline underline-offset-[3px] focus-visible:outline-2 focus-visible:outline-offset-[3px] focus-visible:outline-ring"
-              >[{{ number }}]</a
-            >
-          </template>
+          <a
+            v-for="citation in citations"
+            :key="citation.number"
+            :href="`#${citation.anchorId}`"
+            :aria-label="`Jump to ${citation.label}`"
+            class="text-primary underline underline-offset-[3px] focus-visible:outline-2 focus-visible:outline-offset-[3px] focus-visible:outline-ring"
+            >[{{ citation.number }}]</a
+          >
         </div>
       </li>
     </ol>

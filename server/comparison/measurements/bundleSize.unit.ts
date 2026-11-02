@@ -1,5 +1,6 @@
 import { Effect } from 'effect';
 import { HttpClient, HttpClientResponse } from 'effect/http';
+import { TestClock } from 'effect/testing';
 import { describe, expect, it } from 'vitest';
 
 import { bundlephobiaSizeUrl } from '../../httpDependencies/bundlephobia/client';
@@ -19,7 +20,7 @@ const measurementFor = (version: string) => {
   return measurements[version];
 };
 
-const load = (respond: (version: string) => { status: number; body: unknown }) => {
+const measure = (respond: (version: string) => { status: number; body: unknown }) => {
   const client = HttpClient.make((request) => {
     const requested = decodeURIComponent(new URL(request.url).searchParams.get('package') ?? '');
     const { status, body } = respond(requested.slice(requested.indexOf('@') + 1));
@@ -27,16 +28,31 @@ const load = (respond: (version: string) => { status: number; body: unknown }) =
     return Effect.succeed(HttpClientResponse.fromWeb(request, Response.json(body, { status })));
   });
 
-  return Effect.runPromise(
-    getPackageBundleSize('widget', '1.0.0', '2.0.0').pipe(Effect.provideService(HttpClient.HttpClient, client)),
-  );
+  return getPackageBundleSize('widget', '1.0.0', '2.0.0').pipe(Effect.provideService(HttpClient.HttpClient, client));
 };
+
+const load = (respond: Parameters<typeof measure>[0]) => Effect.runPromise(measure(respond));
 
 describe('getPackageBundleSize', () => {
   it('reports the measurement of each requested version', async () => {
     expect(await load((version) => ({ status: 200, body: measurementFor(version) }))).toMatchObject({
       from: { status: 'available', name: 'widget', version: '1.0.0', size: 100, gzip: 50 },
       to: { status: 'available', name: 'widget', version: '2.0.0', size: 250, gzip: 90 },
+    });
+  });
+
+  it('timestamps both successful measurements using the current Effect clock', async () => {
+    const result = await Effect.runPromise(
+      Effect.gen(function* () {
+        yield* TestClock.setTime(946684800123);
+
+        return yield* measure((version) => ({ status: 200, body: measurementFor(version) }));
+      }).pipe(Effect.provide(TestClock.layer())),
+    );
+
+    expect(result).toMatchObject({
+      from: { status: 'available', retrievedAt: '2000-01-01T00:00:00.123Z' },
+      to: { status: 'available', retrievedAt: '2000-01-01T00:00:00.123Z' },
     });
   });
 

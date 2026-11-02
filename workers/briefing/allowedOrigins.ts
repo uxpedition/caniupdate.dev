@@ -1,5 +1,15 @@
+import { Array, Option, String, pipe } from 'effect';
+
 // The briefing Worker's Origin policy, kept out of the entrypoint module so a test can read it without the
 // `cloudflare:workers` runtime the entrypoint imports.
+
+const originListOrEmpty = Option.getOrElse(() => '');
+
+const splitOrigins = String.split(',');
+
+const trimOrigins = Array.map(String.trim);
+
+const filterNonemptyOrigins = Array.filter<string>(String.isNonEmpty);
 
 /**
  * `BRIEFING_ALLOWED_ORIGIN` is a comma-separated list of origins, because one local session serves the page on more
@@ -9,7 +19,4 @@
  * whatever Origin a request carries.
  */
 export const briefingAllowedOrigins = (allowedOrigin: string | undefined): readonly string[] =>
-  (allowedOrigin ?? '')
-    .split(',')
-    .map((origin) => origin.trim())
-    .filter((origin) => origin !== '');
+  pipe(Option.fromUndefinedOr(allowedOrigin), originListOrEmpty, splitOrigins, trimOrigins, filterNonemptyOrigins);

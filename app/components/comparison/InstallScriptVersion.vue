@@ -1,12 +1,19 @@
 <script setup lang="ts">
 // Vue's generated array-prop validators need the native Array constructor.
-import { Array as EffectArray, Match, Option, Order, Record, Result } from 'effect';
+import { Array as EffectArray, String as Str } from 'effect';
 import { computed } from 'vue';
 
 import type { DeclaredPackageVersion, DeclarationChange } from '#shared/comparison/comparison.defs';
 import type { InstallAnalysis } from '#shared/comparison/evidence/installScripts.defs';
 
-import { installActionLabels, installSourceLink } from './installScripts';
+import {
+  hasFollowedInstallFiles,
+  installCommands,
+  installCoverage,
+  installFindingGroups,
+  installSourceLink,
+  type InstallScriptReaders,
+} from './installScripts';
 
 const props = defineProps<{
   version: DeclaredPackageVersion;
@@ -15,64 +22,19 @@ const props = defineProps<{
   changes: readonly DeclarationChange<string>[];
 }>();
 
-const hookOrder = ['preinstall', 'install', 'postinstall'];
+const readers: InstallScriptReaders = {
+  version: () => props.version,
+  analysis: () => props.analysis,
+  changes: () => props.changes,
+};
 
-const commands = computed(() => {
-  const declared = EffectArray.map(Record.toEntries(props.version.installScriptCommands), ([name, command]) => ({
-    name,
-    command,
-    implicit: false,
-  }));
+const commands = computed(() => installCommands(readers));
 
-  const implicit = EffectArray.filterMap(props.analysis?.scripts ?? [], (script) =>
-    script.origin === 'implicit'
-      ? Result.succeed({ name: script.name, command: script.command, implicit: true })
-      : Result.failVoid,
-  );
+const groups = computed(() => installFindingGroups(readers));
 
-  return EffectArray.map(
-    EffectArray.sortWith(
-      EffectArray.appendAll(declared, implicit),
-      (command: (typeof declared)[number]) => hookOrder.indexOf(command.name),
-      Order.Number,
-    ),
-    (command) => ({
-      ...command,
-      changeLabel: command.implicit
-        ? 'npm default'
-        : Option.match(
-            EffectArray.findFirst(props.changes, (change) => change.name === command.name),
-            { onNone: () => 'unchanged', onSome: (change) => change.kind },
-          ),
-    }),
-  );
-});
+const coverage = computed(() => installCoverage(props.analysis?.status));
 
-const groups = computed(() => {
-  const findings = props.analysis?.findings ?? [];
-  const grouped = EffectArray.groupBy(findings, ({ kind }) => kind);
-
-  return EffectArray.map(EffectArray.dedupe(EffectArray.map(findings, ({ kind }) => kind)), (kind) => ({
-    kind,
-    label: installActionLabels[kind],
-    findings: EffectArray.map(grouped[kind] ?? [], (finding) => ({
-      ...finding,
-      sourceLink: installSourceLink(props.version.name, props.version.version, finding.path, finding.line),
-    })),
-  }));
-});
-
-const coverage = computed(() =>
-  Match.value(props.analysis?.status).pipe(
-    Match.when('unavailable', () => 'Install code unavailable.'),
-    Match.when('partial', () => 'Install code partly checked.'),
-    Match.orElse(() => 'Package files checked for supported code patterns.'),
-  ),
-);
-
-const hasFollowedFiles = computed(() =>
-  EffectArray.some(props.analysis?.scripts ?? [], (script) => script.files.length > 0),
-);
+const hasFollowedFiles = computed(() => hasFollowedInstallFiles(props.analysis?.scripts ?? []));
 </script>
 
 <template>
@@ -141,7 +103,11 @@ const hasFollowedFiles = computed(() =>
         </ul>
       </details>
       <p
-        v-if="!groups.length && analysis.scripts.length && analysis.status !== 'unavailable'"
+        v-if="
+          !EffectArray.isReadonlyArrayNonEmpty(groups) &&
+          EffectArray.isReadonlyArrayNonEmpty(analysis.scripts) &&
+          !Str.Equivalence(analysis.status, 'unavailable')
+        "
         class="mt-3 text-xs leading-[1.7] text-muted-foreground"
       >
         No matching calls found. Other actions may still occur.

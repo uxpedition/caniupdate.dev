@@ -1,3 +1,5 @@
+import { Array as EffectArray, Match, Option } from 'effect';
+
 import type { PackageDeclarationsResponse } from '../comparison/comparison.defs';
 
 type ReviewedComparison = {
@@ -173,17 +175,28 @@ export const REVIEWED_COMPARISONS: readonly ReviewedComparison[] = [
   },
 ];
 
+type ReviewedEvidence = PackageDeclarationsResponse['comparison'][ReviewedComparison['evidence']];
+
+type ReviewedListEvidence = PackageDeclarationsResponse['comparison']['dependencies' | 'peers'];
+
+const hasReviewedEvidence = Match.type<ReviewedEvidence>().pipe(
+  Match.when(EffectArray.isArray<ReviewedEvidence>, EffectArray.isReadonlyArrayNonEmpty<ReviewedListEvidence[number]>),
+  Match.orElse((evidence) => evidence.changed),
+);
+
+const indexableOrFalse = Option.getOrElse(() => false);
+
+const reviewedDeclarationEvidence = Option.flatMap((resolved: PackageDeclarationsResponse) =>
+  Option.map(
+    EffectArray.findFirst(
+      REVIEWED_COMPARISONS,
+      ({ packageName, from, to }) =>
+        packageName === resolved.packageName && from === resolved.from.version && to === resolved.to.version,
+    ),
+    (entry) => hasReviewedEvidence(resolved.comparison[entry.evidence]),
+  ),
+);
+
 /** An allowlisted URL alone is insufficient: the rendered declaration tier must support its reviewed evidence. */
-export const isReviewedComparisonIndexable = (declarations: PackageDeclarationsResponse | undefined): boolean => {
-  if (declarations === undefined) return false;
-
-  const entry = REVIEWED_COMPARISONS.find(
-    ({ packageName, from, to }) =>
-      packageName === declarations.packageName && from === declarations.from.version && to === declarations.to.version,
-  );
-
-  if (entry === undefined) return false;
-  const evidence = declarations.comparison[entry.evidence];
-
-  return Array.isArray(evidence) ? evidence.length > 0 : evidence.changed;
-};
+export const isReviewedComparisonIndexable = (declarations: PackageDeclarationsResponse | undefined): boolean =>
+  Option.fromUndefinedOr(declarations).pipe(reviewedDeclarationEvidence, indexableOrFalse);

@@ -1,6 +1,5 @@
 import { QueryClient } from '@tanstack/vue-query';
 import { Predicate, Schema } from 'effect';
-import type { NitroFetchRequest } from 'nitropack/types';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ref, toValue } from 'vue';
 
@@ -100,7 +99,7 @@ class FakeSocket {
   }
 
   /** A frame the page must not try to read. */
-  rawSnapshot(data: string): void {
+  rawSnapshot<T>(data: T): void {
     this.readyState = 1;
     this.#dispatch('message', data);
   }
@@ -111,7 +110,7 @@ class FakeSocket {
     this.#dispatch('close');
   }
 
-  #dispatch(type: SocketEvent, data?: string): void {
+  #dispatch<T>(type: SocketEvent, data?: T): void {
     for (const listener of this.#listeners[type]) listener({ data });
   }
 }
@@ -203,9 +202,6 @@ const waitForSocket = async (index: number) => {
 };
 
 describe('packageBriefingQueryOptions', () => {
-  const rejectingFetch = <T, R extends NitroFetchRequest>(_url: R): Promise<T> =>
-    Promise.reject(new Error('not called'));
-
   beforeEach(() => {
     FakeSocket.instances = [];
     vi.stubGlobal('WebSocket', FakeSocket);
@@ -215,13 +211,6 @@ describe('packageBriefingQueryOptions', () => {
   afterEach(() => {
     vi.unstubAllGlobals();
     vi.useRealTimers();
-  });
-
-  it('uses a separate key for the briefing endpoint with normalized versions', () => {
-    const options = packageBriefingQueryOptions(rejectingFetch, ref(' react '), ref(' 19.0.0 '), ref(' 19.3.0 '));
-
-    expect(toValue(options.queryKey)).toEqual(['npm', 'packages', 'briefing', 'react', '19.0.0', '19.3.0']);
-    expect(toValue(options.enabled)).toBe(false);
   });
 
   it('submits exactly once, without retries, and renders an available result without a socket', async () => {
@@ -236,6 +225,40 @@ describe('packageBriefingQueryOptions', () => {
     );
     expect(FakeSocket.instances).toEqual([]);
     expect(statuses).toEqual([]);
+  });
+
+  it.each([
+    { status: 'available', packageName: 'minimist', from: '1.0.0', to: '2.0.0' },
+    { ...pending(), revision: -1 },
+    { ...pending(), eventsUrl: 'https://example.test/events' },
+    { ...available(), packet: { apiKey: 'PRIVATE_SUBMISSION_MARKER' } },
+    { ...available(), briefing: { ...briefing(), providerError: 'PRIVATE_SUBMISSION_MARKER' } },
+  ])('rejects a malformed or private-field submission before opening a subscription: %j', async (response) => {
+    requestFetch.mockResolvedValue(response);
+
+    const failure = await Promise.resolve(runQuery([], new AbortController().signal)).catch((cause: unknown) => cause);
+
+    expect(failure).toBeInstanceOf(Error);
+    expect(String(failure)).not.toContain('PRIVATE_SUBMISSION_MARKER');
+    expect(requestFetch).toHaveBeenCalledTimes(1);
+    expect(FakeSocket.instances).toEqual([]);
+  });
+
+  it('preserves an arbitrary abort reason during the resubmission pause without another POST', async () => {
+    vi.useFakeTimers();
+    const controller = new AbortController();
+    const reason = { cancelled: 'comparison changed' };
+    requestFetch.mockRejectedValueOnce(submissionFailure());
+    const promise = runQuery([], controller.signal);
+    const rejection = expect(promise).rejects.toBe(reason);
+
+    await vi.advanceTimersByTimeAsync(100);
+    controller.abort(reason);
+    await rejection;
+    await vi.advanceTimersByTimeAsync(1_000);
+
+    expect(requestFetch).toHaveBeenCalledTimes(1);
+    expect(FakeSocket.instances).toEqual([]);
   });
 
   it.each(['request-rate-limited', 'generation-rate-limited'])(
@@ -611,11 +634,18 @@ describe('packageBriefingQueryOptions', () => {
     expect(FakeSocket.instances).toHaveLength(1);
   });
 
-  it('fails the query on a frame the protocol does not define instead of waiting forever', async () => {
+  it.each([
+    'not JSON',
+    '{"status":"available","revision":4,"packet":{"apiKey":"leak"}}',
+    '{"status":"running","revision":4,"prompt":"private"}',
+    42,
+    new String('{"status":"running","revision":4}'),
+    new ArrayBuffer(2),
+  ])('fails the query on a malformed or non-text frame instead of waiting forever: %j', async (data) => {
     const promise = startQuery(pending(), [], new AbortController().signal);
 
     const socket = await waitForSocket(0);
-    socket.rawSnapshot('{"status":"available","revision":4,"packet":{"apiKey":"leak"}}');
+    socket.rawSnapshot(data);
 
     await expect(promise).rejects.toThrow('The briefing stream sent a frame the page cannot read');
     expect(socket.closeCalls).toBe(1);

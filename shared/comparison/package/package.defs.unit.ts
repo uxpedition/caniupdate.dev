@@ -211,6 +211,67 @@ describe('toPackageVersion', () => {
     expect(curate(lodashManifest).engines).toEqual({ node: '', rhino: '' });
   });
 
+  it('splits engines at the first space, keeps the last duplicate and preserves own dictionary keys', () => {
+    const engines = curate({
+      ...lodashManifest,
+      engines: ['node >=18', 'node  >=22  ', 'rhino', '__proto__ >=1', 'tab\t>=2'],
+    }).engines;
+
+    expect(engines).toEqual(JSON.parse('{"node":">=22","rhino":"","__proto__":">=1","tab\\t>=2":""}'));
+    expect(Object.hasOwn(engines, '__proto__')).toBe(true);
+  });
+
+  it('keeps optional peers in own-key order and lifecycle commands in execution order, including empty commands', () => {
+    const version = curate({
+      ...vueManifest,
+      peerDependenciesMeta: {
+        ['__proto__']: { optional: true },
+        required: { optional: false },
+        unspecified: {},
+        vue: { optional: true },
+      },
+      scripts: { postinstall: 'post', test: 'test', install: '', preinstall: 'pre' },
+    });
+
+    expect(version.optionalPeers).toEqual(['__proto__', 'vue']);
+    expect(version.installScripts).toEqual(['preinstall', 'install', 'postinstall']);
+    expect(Object.entries(version.installScriptCommands)).toEqual([
+      ['preinstall', 'pre'],
+      ['install', ''],
+      ['postinstall', 'post'],
+    ]);
+  });
+
+  it('preserves absent, empty and null declarations and nested export/type-mapping order', () => {
+    const base = { name: 'fixture', version: '1.0.0', dist: { tarball: 'https://example.com/a.tgz', shasum: 'abc' } };
+
+    const absent = curate(base);
+
+    const declared = curate({
+      ...base,
+      deprecated: '',
+      main: '',
+      exports: { '.': { types: './a.d.ts', default: './a.js', import: './b.js' } },
+      typesVersions: { '>=5': { '*': ['new/*'] }, '*': { '*': ['old/*'] } },
+      licenses: [{ type: '' }, { type: ' MIT ' }],
+    });
+
+    expect(absent.moduleFormat).not.toHaveProperty('exports');
+    expect(absent).not.toHaveProperty('deprecationMessage');
+    expect(declared.deprecated).toBe(true);
+    expect(declared.deprecationMessage).toBe('');
+    expect(declared.licenses).toEqual([' MIT ']);
+    expect(declared.moduleFormat.main).toBe('');
+    expect(JSON.stringify(declared.moduleFormat.exports)).toBe(
+      '{".":{"types":"./a.d.ts","default":"./a.js","import":"./b.js"}}',
+    );
+    expect(JSON.stringify(declared.moduleFormat.typesVersions)).toBe('{">=5":{"*":["new/*"]},"*":{"*":["old/*"]}}');
+    expect(curate({ ...base, exports: null, typesVersions: null }).moduleFormat).toEqual({
+      exports: null,
+      typesVersions: null,
+    });
+  });
+
   it('trims a published description and drops a blank one', () => {
     // vue@3.5.0 publishes 'The progressive JavaScript framework for building modern web UI.'; dayjs shipped ''
     // for its first releases, so both padded and blank values reach the parsed version.

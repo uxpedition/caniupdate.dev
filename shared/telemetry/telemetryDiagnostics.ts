@@ -1,4 +1,4 @@
-import { Effect } from 'effect';
+import { Effect, Match, Number as Num, Predicate, String as Str } from 'effect';
 import type { H3Event } from 'h3';
 
 import { runWithTelemetry } from '#shared/telemetry/telemetry';
@@ -16,6 +16,7 @@ export type ServerDiagnosticBody = 'runtime.error' | 'runtime.warning';
 export type ServerDiagnosticSend = (body: ServerDiagnosticBody, attributes: Record<string, string>) => Promise<void>;
 
 /** One diagnostic export per owned (request, error) pair; capacity and privacy live in send and shared policy. */
+// Weak identity must not retain requests or errors after their native owners release them.
 const diagnosticOwnership = new WeakMap<H3Event, WeakSet<Error>>();
 
 const markServerDiagnosticOwned = (event: H3Event, error: Error): boolean => {
@@ -32,13 +33,24 @@ const markServerDiagnosticOwned = (event: H3Event, error: Error): boolean => {
   return true;
 };
 
+const isTelemetryPath = Str.startsWith('/api/telemetry');
+
+const isBelowServerErrorStatus = Num.isLessThan(500);
+
+const diagnosticLog = Match.type<ServerDiagnosticBody>().pipe(
+  Match.when('runtime.error', (body) => Effect.logError(body)),
+  Match.orElse((body) => Effect.logWarning(body)),
+);
+
 /** Telemetry recursion, expected client outcomes and aborted requests are not diagnostics. */
 export const isServerDiagnosticReportable = (event: H3Event, cause: unknown, status: number | undefined): boolean => {
-  if (new URL(event.path ?? '/', 'http://localhost').pathname.startsWith('/api/telemetry')) return false;
+  // URL parsing stays native: malformed paths retain their original synchronous error.
+  if (isTelemetryPath(new URL(event.path ?? '/', 'http://localhost').pathname)) return false;
 
-  if (status !== undefined && status < 500) return false;
+  // Effect's number order puts NaN below finite numbers; native `NaN < 500` was false.
+  if (!Predicate.isUndefined(status) && !Num.Equivalence(status, NaN) && isBelowServerErrorStatus(status)) return false;
 
-  if (cause instanceof Error && cause.name === 'AbortError') return false;
+  if (Predicate.isError(cause) && Str.Equivalence(cause.name, 'AbortError')) return false;
 
   return true;
 };
@@ -47,11 +59,10 @@ export const isServerDiagnosticReportable = (event: H3Event, cause: unknown, sta
 export const createServerDiagnosticSend =
   (event: H3Event, telemetry: ServerTelemetryBaseConfig): ServerDiagnosticSend =>
   async (body, attributes) => {
-    if (!telemetry.enabled || telemetry.endpoint.trim() === '') return;
+    // Native async/catch retain construction/getter failures and Promise settlement phases.
+    if (!telemetry.enabled || Str.isEmpty(Str.trim(telemetry.endpoint))) return;
     await runWithTelemetry(
-      (body === 'runtime.error' ? Effect.logError(body) : Effect.logWarning(body)).pipe(
-        Effect.annotateLogs(attributes),
-      ),
+      diagnosticLog(body).pipe(Effect.annotateLogs(attributes)),
       {
         serviceName: 'can-i-update-nuxt',
         endpoint: telemetry.endpoint,
@@ -77,12 +88,12 @@ export const reportServerDiagnostic = async (event: H3Event, options: ServerDiag
 
   if (!isServerDiagnosticReportable(event, error, status)) return;
 
-  if (status === undefined && error === undefined) return;
+  if (Predicate.isUndefined(status) && Predicate.isUndefined(error)) return;
 
-  if (error instanceof Error && !markServerDiagnosticOwned(event, error)) return;
+  if (Predicate.isError(error) && !markServerDiagnosticOwned(event, error)) return;
   const attributes = sanitizedErrorAttributes(source, error);
 
-  if (attributes === undefined) return;
+  if (Predicate.isUndefined(attributes)) return;
 
   try {
     await send(body, attributes);

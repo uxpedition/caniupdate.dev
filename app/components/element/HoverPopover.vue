@@ -1,3 +1,13 @@
+<script lang="ts">
+import { Boolean as Boolean_, Match } from 'effect';
+import { constFalse, constTrue, constVoid } from 'effect/Function';
+
+const acceptsHover = Match.type<string>().pipe(Match.when('touch', constFalse), Match.orElse(constTrue));
+
+// Reka dispatches cancelable focus events synchronously; retain the native receiver.
+const preventDefault = (event: Event) => event.preventDefault();
+</script>
+
 <script setup lang="ts">
 import { PopoverContent, PopoverPortal, PopoverRoot, PopoverTrigger } from 'reka-ui';
 import { onBeforeUnmount, ref } from 'vue';
@@ -10,20 +20,30 @@ const openedByHover = ref(false);
 
 let closeTimer: ReturnType<typeof setTimeout> | undefined;
 
+// Vue's model setter emits synchronously. Keep model/ref writes here, not in a second store.
+const openFromHover = Boolean_.match({
+  onTrue: constVoid,
+  onFalse: () => {
+    openedByHover.value = true;
+    open.value = true;
+  },
+});
+
 const cancelClose = () => {
+  // Keep the native handle API: cancellation and reset happen before any transition.
   clearTimeout(closeTimer);
   closeTimer = undefined;
 };
 
-const showOnHover = (event: PointerEvent) => {
-  if (event.pointerType === 'touch') return;
+const enterHover = Boolean_.match({
+  onFalse: constVoid,
+  onTrue: () => {
+    cancelClose();
+    openFromHover(open.value);
+  },
+});
 
-  cancelClose();
-
-  if (open.value) return;
-  openedByHover.value = true;
-  open.value = true;
-};
+const showOnHover = (event: PointerEvent) => enterHover(acceptsHover(event.pointerType));
 
 const setOpen = (value: boolean) => {
   cancelClose();
@@ -31,16 +51,28 @@ const setOpen = (value: boolean) => {
   open.value = value;
 };
 
+// Native timers preserve the owned handle and exact 150 ms callback dispatch.
+const closeAfterHover = () => {
+  open.value = false;
+  closeTimer = undefined;
+};
+
+const scheduleHoverClose = Boolean_.match({
+  onFalse: constVoid,
+  onTrue: () => {
+    closeTimer = setTimeout(closeAfterHover, 150);
+  },
+});
+
 const scheduleClose = () => {
   cancelClose();
-
-  if (!openedByHover.value) return;
-
-  closeTimer = setTimeout(() => {
-    open.value = false;
-    closeTimer = undefined;
-  }, 150);
+  scheduleHoverClose(openedByHover.value);
 };
+
+const preventHoverAutoFocus = Match.type<Event>().pipe(
+  Match.when((_event: Event) => openedByHover.value, preventDefault),
+  Match.orElse(constVoid),
+);
 
 onBeforeUnmount(cancelClose);
 </script>
@@ -61,8 +93,8 @@ onBeforeUnmount(cancelClose);
         :side-offset="6"
         :collision-padding="12"
         :aria-label="label"
-        @open-auto-focus="openedByHover && $event.preventDefault()"
-        @close-auto-focus="openedByHover && $event.preventDefault()"
+        @open-auto-focus="preventHoverAutoFocus"
+        @close-auto-focus="preventHoverAutoFocus"
         @pointerenter="cancelClose"
         @pointerleave="scheduleClose"
         @focusin="

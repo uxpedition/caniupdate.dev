@@ -1,8 +1,23 @@
 import type { AnyNode, ImportDeclaration, Pattern, Program } from 'acorn';
 import { fullAncestor } from 'acorn-walk';
-import { Effect, Match, Predicate, Schema } from 'effect';
+import {
+  Array,
+  Effect,
+  Match,
+  MutableHashMap,
+  MutableHashSet,
+  Number as Num,
+  Option,
+  Predicate,
+  Schema,
+  String,
+} from 'effect';
 
-export type Scope = { parent: Scope | undefined; functionScope: boolean; bindings: Map<string, Binding> };
+export type Scope = {
+  parent: Scope | undefined;
+  functionScope: boolean;
+  bindings: MutableHashMap.MutableHashMap<string, Binding>;
+};
 
 type Binding = {
   scope: Scope;
@@ -12,32 +27,40 @@ type Binding = {
   mutated: boolean;
 };
 
-export type Bindings = { scopes: WeakMap<AnyNode, Scope>; globals: Set<string>; reassigned: boolean };
-
-const scopeTypes = {
-  Program: true,
-  BlockStatement: true,
-  FunctionDeclaration: true,
-  FunctionExpression: true,
-  ArrowFunctionExpression: true,
-  CatchClause: true,
-  ForStatement: true,
-  ForInStatement: true,
-  ForOfStatement: true,
-  SwitchStatement: true,
-  StaticBlock: true,
+export type Bindings = {
+  // Acorn nodes are mutable SDK objects; scope ownership must use node identity without hashing or retaining keys.
+  scopes: WeakMap<AnyNode, Scope>;
+  globals: MutableHashSet.MutableHashSet<string>;
+  reassigned: boolean;
 };
 
-const functionTypes = {
-  Program: true,
-  FunctionDeclaration: true,
-  FunctionExpression: true,
-  ArrowFunctionExpression: true,
-};
+const isScopeType = Schema.is(
+  Schema.Literals([
+    'Program',
+    'BlockStatement',
+    'FunctionDeclaration',
+    'FunctionExpression',
+    'ArrowFunctionExpression',
+    'CatchClause',
+    'ForStatement',
+    'ForInStatement',
+    'ForOfStatement',
+    'SwitchStatement',
+    'StaticBlock',
+  ]),
+);
 
-const globalNames = { require: true, process: true, fetch: true, eval: true, Function: true, globalThis: true };
+const isFunctionScope = Schema.is(
+  Schema.Literals(['Program', 'FunctionDeclaration', 'FunctionExpression', 'ArrowFunctionExpression']),
+);
+
+const isGlobalName = Schema.is(Schema.Literals(['require', 'process', 'fetch', 'eval', 'Function', 'globalThis']));
+
+const exceedsReferenceDepth = Num.isGreaterThan(12);
 
 export class SyntaxInspectionError extends Schema.TaggedError<SyntaxInspectionError>()('SyntaxInspectionError', {}) {}
+
+const stripNodePrefix = String.replace(/^node:/, '');
 
 export const walkSyntax = (
   program: Program,
@@ -50,32 +73,30 @@ export const walkSyntax = (
     catch: () => new SyntaxInspectionError(),
   });
 
-export const literal = (node: AnyNode | null | undefined): string | undefined =>
-  Match.value(node).pipe(
-    Match.when({ type: 'Literal', value: Predicate.isString }, (value) => value.value),
-    Match.when({ type: 'TemplateLiteral' }, (value) =>
-      value.expressions.length === 0 ? (value.quasis[0]?.value.cooked ?? undefined) : undefined,
-    ),
-    Match.orElse(() => undefined),
-  );
+export const literal = Match.type<AnyNode | null | undefined>().pipe(
+  Match.when({ type: 'Literal', value: Predicate.isString }, (value) => value.value),
+  Match.when({ type: 'TemplateLiteral' }, (value) =>
+    Array.isArrayEmpty(value.expressions) ? (value.quasis[0]?.value.cooked ?? undefined) : undefined,
+  ),
+  Match.orElse(() => undefined),
+);
 
-export const property = (node: AnyNode): string | undefined =>
-  Match.value(node).pipe(
-    Match.when({ type: 'MemberExpression' }, (node) =>
-      !node.computed && node.property.type === 'Identifier' ? node.property.name : literal(node.property),
-    ),
-    Match.orElse(() => undefined),
-  );
+export const property = Match.type<AnyNode>().pipe(
+  Match.when({ type: 'MemberExpression' }, (node) =>
+    !node.computed && node.property.type === 'Identifier' ? node.property.name : literal(node.property),
+  ),
+  Match.orElse(() => undefined),
+);
 
 const scopeAt = Effect.fnUntraced(function* (ancestors: AnyNode[], state: Bindings): Effect.fn.Return<Scope> {
   let parent: Scope | undefined;
 
   for (const node of ancestors) {
-    if (!Object.hasOwn(scopeTypes, node.type)) continue;
+    if (!isScopeType(node.type)) continue;
     let scope = state.scopes.get(node);
 
     if (!scope) {
-      scope = { parent, functionScope: Object.hasOwn(functionTypes, node.type), bindings: new Map() };
+      scope = { parent, functionScope: isFunctionScope(node.type), bindings: MutableHashMap.empty() };
       state.scopes.set(node, scope);
     }
 
@@ -88,7 +109,10 @@ const scopeAt = Effect.fnUntraced(function* (ancestors: AnyNode[], state: Bindin
 });
 
 const binding = Effect.fnUntraced(function* (scope: Scope, name: string): Effect.fn.Return<Binding | undefined> {
-  return scope.bindings.get(name) ?? (scope.parent ? yield* binding(scope.parent, name) : undefined);
+  return (
+    Option.getOrUndefined(MutableHashMap.get(scope.bindings, name)) ??
+    (scope.parent ? yield* binding(scope.parent, name) : undefined)
+  );
 });
 
 const declareObject = Effect.fnUntraced(function* (
@@ -112,7 +136,8 @@ const declare = Effect.fnUntraced(function* (
   init?: AnyNode,
   suffix: string = '',
 ): Effect.fn.Return<void> {
-  if (pattern.type === 'Identifier') scope.bindings.set(pattern.name, { scope, init, suffix, mutated: false });
+  if (pattern.type === 'Identifier')
+    MutableHashMap.set(scope.bindings, pattern.name, { scope, init, suffix, mutated: false });
   else if (pattern.type === 'ObjectPattern') yield* declareObject(pattern, scope, init, suffix);
   else if (pattern.type === 'AssignmentPattern') yield* declare(pattern.left, scope);
   else if (pattern.type === 'RestElement') yield* declare(pattern.argument, scope);
@@ -124,21 +149,25 @@ const functionParent = Effect.fnUntraced(function* (scope: Scope): Effect.fn.Ret
   return scope.functionScope || !scope.parent ? scope : yield* functionParent(scope.parent);
 });
 
+const importedName = Match.type<ImportDeclaration['specifiers'][number]>().pipe(
+  Match.when({ type: 'ImportSpecifier' }, (entry) =>
+    entry.imported.type === 'Identifier' ? entry.imported.name : literal(entry.imported),
+  ),
+  Match.orElse(() => undefined),
+);
+
 const collectImports = (node: ImportDeclaration, scope: Scope): Effect.Effect<void> =>
   Effect.sync(() => {
-    const source = literal(node.source)?.replace(/^node:/, '');
+    const value = literal(node.source);
+    const source = value === undefined ? undefined : stripNodePrefix(value);
 
     if (source === undefined) return;
 
-    for (const entry of node.specifiers) {
-      let imported: string | undefined;
-
-      if (entry.type === 'ImportSpecifier')
-        imported = entry.imported.type === 'Identifier' ? entry.imported.name : literal(entry.imported);
-
+    Array.forEach(node.specifiers, (entry) => {
+      const imported = importedName(entry);
       const name = imported === undefined ? `module:${source}` : `module:${source}.${imported}`;
-      scope.bindings.set(entry.local.name, { scope, suffix: '', reference: name, mutated: false });
-    }
+      MutableHashMap.set(scope.bindings, entry.local.name, { scope, suffix: '', reference: name, mutated: false });
+    });
   });
 
 const collect = Effect.fnUntraced(function* (node: AnyNode, scope: Scope): Effect.fn.Return<void> {
@@ -178,7 +207,7 @@ const invalidate = Effect.fnUntraced(function* (name: string, scope: Scope, stat
   if ((yield* identifierReference(name, scope, state, new Set())) !== undefined) state.reassigned = true;
 
   if (found) found.mutated = true;
-  else state.globals.add(name);
+  else MutableHashSet.add(state.globals, name);
 });
 
 const invalidatePattern = Effect.fnUntraced(function* (
@@ -203,7 +232,7 @@ const invalidatePattern = Effect.fnUntraced(function* (
 export const buildBindings = Effect.fnUntraced(function* (
   program: Program,
 ): Effect.fn.Return<Bindings, SyntaxInspectionError> {
-  const state: Bindings = { scopes: new WeakMap(), globals: new Set(), reassigned: false };
+  const state: Bindings = { scopes: new WeakMap(), globals: MutableHashSet.empty(), reassigned: false };
   yield* walkSyntax(
     program,
     Effect.fnUntraced(function* (node, ancestors) {
@@ -236,13 +265,14 @@ const identifierReference = Effect.fnUntraced(function* (
 ): Effect.fn.Return<string | undefined> {
   const found = yield* binding(scope, name);
 
-  if (!found) return Object.hasOwn(globalNames, name) && !state.globals.has(name) ? `global:${name}` : undefined;
+  if (!found) return isGlobalName(name) && !MutableHashSet.has(state.globals, name) ? `global:${name}` : undefined;
 
+  // Resolution cycles compare mutable Binding objects by identity, without probing hash/equality hooks on that graph.
   if (found.mutated || seen.has(found)) return undefined;
   seen.add(found);
   const value = found.reference ?? (yield* reference(found.init, found.scope, state, seen));
 
-  return value === undefined ? undefined : value + found.suffix;
+  return value === undefined ? undefined : String.concat(value, found.suffix);
 });
 
 const memberReference = Effect.fnUntraced(function* (
@@ -257,11 +287,10 @@ const memberReference = Effect.fnUntraced(function* (
   return key === undefined || object === undefined ? undefined : `${object}.${key}`;
 });
 
-const moduleReference = (node: AnyNode | null | undefined): string | undefined =>
-  Match.value(literal(node)).pipe(
-    Match.when(Predicate.isString, (source) => `module:${source.replace(/^node:/, '')}`),
-    Match.orElse(() => undefined),
-  );
+const moduleName = Match.type<string | undefined>().pipe(
+  Match.when(Predicate.isString, (source) => `module:${stripNodePrefix(source)}`),
+  Match.orElse(() => undefined),
+);
 
 const callReference = Effect.fnUntraced(function* (
   node: Extract<AnyNode, { type: 'CallExpression' }>,
@@ -270,7 +299,7 @@ const callReference = Effect.fnUntraced(function* (
   seen: Set<Binding>,
 ): Effect.fn.Return<string | undefined> {
   return (yield* reference(node.callee, scope, state, seen)) === 'global:require'
-    ? moduleReference(node.arguments[0])
+    ? moduleName(literal(node.arguments[0]))
     : undefined;
 });
 
@@ -280,7 +309,7 @@ export const reference = Effect.fnUntraced(function* (
   state: Bindings,
   seen: Set<Binding> = new Set<Binding>(),
 ): Effect.fn.Return<string | undefined> {
-  if (!node || seen.size > 12) return undefined;
+  if (!node || exceedsReferenceDepth(seen.size)) return undefined;
 
   switch (node.type) {
     case 'Identifier':
@@ -294,7 +323,7 @@ export const reference = Effect.fnUntraced(function* (
     case 'AwaitExpression':
       return yield* reference(node.argument, scope, state, seen);
     case 'ImportExpression':
-      return moduleReference(node.source);
+      return moduleName(literal(node.source));
     default:
       return undefined;
   }

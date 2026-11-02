@@ -1,4 +1,4 @@
-import { Effect } from 'effect';
+import { Effect, Record as Rec, String as Str } from 'effect';
 import { HttpClient, HttpClientRequest } from 'effect/http';
 
 type RegistryJsonOptions = {
@@ -19,10 +19,11 @@ export const getRegistryJson = Effect.fn('Registry.getJson')(function* (
   path: string,
   options: RegistryJsonOptions = {},
 ) {
-  const url = new URL(`https://registry.npmjs.org${path}`);
+  // Native URL/search-parameter operations preserve the SDK's encoding rules.
+  const url = new URL(Str.concat('https://registry.npmjs.org', path));
 
-  for (const [name, value] of Object.entries(options.query ?? {})) {
-    url.searchParams.set(name, String(value));
+  for (const [name, value] of Rec.toEntries(options.query ?? {})) {
+    url.searchParams.set(name, Str.String(value));
   }
 
   let request = HttpClientRequest.get(url.href);

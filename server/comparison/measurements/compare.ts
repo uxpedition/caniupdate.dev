@@ -1,3 +1,5 @@
+import { Array, Match, MutableHashMap, Number as Num, Option, Order, Predicate, Result, Schema } from 'effect';
+
 import type {
   AdvisoryComparison,
   AdvisoryGroup,
@@ -12,16 +14,17 @@ import { compareInstallImplementation } from '../installScripts/compare';
 
 type UnpackedSize = { value: number | null; source: 'registry' | 'tarball' | null };
 
+const isDeclaredSize = Schema.is(Schema.Natural);
+
 function unpackedSize(version: ComparisonVersion): UnpackedSize {
   const declared = version.dist.unpackedSize;
 
-  if (declared !== undefined && Number.isSafeInteger(declared) && declared >= 0)
-    return { value: declared, source: 'registry' };
+  if (isDeclaredSize(declared)) return { value: declared, source: 'registry' };
 
   // Partial tarballs have a complete inventory; only captured changelog text is partial.
   if (version.tarball.status !== 'unavailable') {
     return {
-      value: version.tarball.files.reduce((sum, file) => sum + (file.type === 'file' ? file.size : 0), 0),
+      value: Array.reduce(version.tarball.files, 0, (sum, file) => Num.sum(sum, file.type === 'file' ? file.size : 0)),
       source: 'tarball',
     };
   }
@@ -29,158 +32,200 @@ function unpackedSize(version: ComparisonVersion): UnpackedSize {
   return { value: null, source: null };
 }
 
-function sizeComparison(from: number | null, to: number | null, reasons: string[] = []): SizeComparison {
-  const result: SizeComparison = {
-    status: 'partial',
+const sizeComparison = Match.fn((from: number | null, to: number | null, reasons?: string[]) => ({
+  from,
+  to,
+  comparable: reasons === undefined || Array.isArrayEmpty(reasons),
+})).pipe(
+  Match.when({ from: Predicate.isNumber, to: Predicate.isNumber, comparable: true }, ({ from, to }): SizeComparison => {
+    const delta = Num.subtract(to, from);
+
+    return {
+      status: 'available',
+      from,
+      to,
+      delta,
+      percent: from === 0 ? null : Num.multiply(Num.divideUnsafe(delta, from), 100),
+      reasons: [],
+    };
+  }),
+  Match.orElse(({ from, to }, _from, _to, reasons = []): SizeComparison => ({
+    status: from === null && to === null ? 'unavailable' : 'partial',
     from,
     to,
     delta: null,
     percent: null,
-    reasons: [...reasons],
-  };
+    reasons: Array.appendAll(
+      reasons,
+      Array.filterMap(
+        [
+          [from, 'from measurement unavailable'],
+          [to, 'to measurement unavailable'],
+        ] as const,
+        ([value, reason]) => (value === null ? Result.succeed(reason) : Result.failVoid),
+      ),
+    ),
+  })),
+);
 
-  if (from === null) result.reasons.push('from measurement unavailable');
+const advisoryAliases = Match.type<PackageAdvisory>().pipe(
+  Match.when({ detailsStatus: 'available' }, ({ aliases }) => aliases ?? []),
+  Match.orElse(() => []),
+);
 
-  if (to === null) result.reasons.push('to measurement unavailable');
-
-  if (from === null && to === null) result.status = 'unavailable';
-
-  if (from === null || to === null || reasons.length > 0) return result;
-  result.status = 'available';
-  result.delta = to - from;
-  result.percent = from === 0 ? null : (result.delta / from) * 100;
-
-  return result;
-}
-
-function advisoryAliases(advisory: PackageAdvisory): readonly string[] {
-  return advisory.detailsStatus === 'available' ? (advisory.aliases ?? []) : [];
-}
-
-function advisoryRoot(parents: Map<string, string>, id: string): string {
+function advisoryRoot(parents: MutableHashMap.MutableHashMap<string, string>, id: string): string {
   let current = id;
-  let parent = parents.get(current);
+  let parent = Option.getOrUndefined(MutableHashMap.get(parents, current));
 
   while (parent !== undefined) {
     current = parent;
-    parent = parents.get(current);
+    parent = Option.getOrUndefined(MutableHashMap.get(parents, current));
   }
 
   let next = id;
-  parent = parents.get(next);
+  parent = Option.getOrUndefined(MutableHashMap.get(parents, next));
 
   while (parent !== undefined && parent !== current) {
-    parents.set(next, current);
+    MutableHashMap.set(parents, next, current);
     next = parent;
-    parent = parents.get(next);
+    parent = Option.getOrUndefined(MutableHashMap.get(parents, next));
   }
 
   return current;
 }
 
 function groupsByAdvisoryIdentity(
-  parents: Map<string, string>,
+  parents: MutableHashMap.MutableHashMap<string, string>,
   from: PackageVulnerabilities,
   to: PackageVulnerabilities,
-): Map<string, AdvisoryGroup> {
-  const groups = new Map<string, AdvisoryGroup>();
+): AdvisoryGroup[] {
+  const groups = MutableHashMap.empty<string, AdvisoryGroup>();
 
-  for (const [side, evidence] of [
-    ['from', from],
-    ['to', to],
-  ] as const) {
-    for (const record of evidence.advisories) {
-      const key = advisoryRoot(parents, record.id);
-      let group = groups.get(key);
+  Array.forEach(
+    [
+      ['from', from],
+      ['to', to],
+    ] as const,
+    ([side, evidence]) =>
+      Array.forEach(evidence.advisories, (record) => {
+        const key = advisoryRoot(parents, record.id);
 
-      if (!group) {
-        group = { ids: [], aliases: [], from: [], to: [] };
-        groups.set(key, group);
-      }
+        const group = MutableHashMap.get(groups, key).pipe(
+          Option.getOrElse((): AdvisoryGroup => {
+            const created: AdvisoryGroup = { ids: [], aliases: [], from: [], to: [] };
+            MutableHashMap.set(groups, key, created);
 
-      group[side].push(record);
-    }
-  }
+            return created;
+          }),
+        );
 
-  return groups;
+        group[side].push(record);
+      }),
+  );
+
+  return Array.fromIterable(MutableHashMap.values(groups));
 }
+
+const localeOrder = Order.make<string>((left, right) => {
+  const compared = left.localeCompare(right);
+
+  return compared < 0 ? -1 : compared > 0 ? 1 : 0;
+});
+
+const advisoryIdOrder = Order.mapInput(localeOrder, (record: PackageAdvisory) => record.id);
+
+const advisoryGroupOrder = Order.mapInput(localeOrder, (group: AdvisoryGroup) => group.ids[0] ?? '');
 
 function groupAdvisories(from: PackageVulnerabilities, to: PackageVulnerabilities): AdvisoryGroup[] {
   // Union-find joins aliases transitively; `related` records are deliberately not identities.
-  const parents = new Map<string, string>();
+  const parents = MutableHashMap.empty<string, string>();
 
-  for (const record of [...from.advisories, ...to.advisories]) {
-    for (const alias of advisoryAliases(record)) {
+  Array.forEach(Array.appendAll(from.advisories, to.advisories), (record) =>
+    Array.forEach(advisoryAliases(record), (alias) => {
       const left = advisoryRoot(parents, record.id);
       const right = advisoryRoot(parents, alias);
 
-      if (left !== right) parents.set(right, left);
-    }
-  }
+      if (left !== right) MutableHashMap.set(parents, right, left);
+    }),
+  );
 
-  return [...groupsByAdvisoryIdentity(parents, from, to).values()]
-    .map((group) => {
-      const records = [...group.from, ...group.to];
-      group.ids = [...new Set(records.map((record) => record.id))].sort();
-      group.aliases = [...new Set(records.flatMap((record) => advisoryAliases(record)))].sort();
-      group.from.sort((a, b) => a.id.localeCompare(b.id));
-      group.to.sort((a, b) => a.id.localeCompare(b.id));
+  const groups = groupsByAdvisoryIdentity(parents, from, to);
 
-      return group;
-    })
-    .sort((a, b) => (a.ids[0] ?? '').localeCompare(b.ids[0] ?? ''));
+  Array.forEach(groups, (group) => {
+    const records = Array.appendAll(group.from, group.to);
+
+    // These arrays belong to this comparison; immutable sorts would copy them again.
+    group.ids = Array.dedupe(Array.map(records, (record) => record.id)).sort(Order.String);
+    group.aliases = Array.dedupe(Array.flatMap(records, advisoryAliases)).sort(Order.String);
+    group.from.sort(advisoryIdOrder);
+    group.to.sort(advisoryIdOrder);
+  });
+
+  return groups.sort(advisoryGroupOrder);
 }
 
-function advisoryCategory(group: AdvisoryGroup, complete: boolean): 'both' | 'uncertain' | 'fromOnly' | 'toOnly' {
-  if (group.from.length && group.to.length) return 'both';
+const advisoryCategory = Match.fn((group: AdvisoryGroup, complete: boolean) => ({
+  from: Array.isArrayNonEmpty(group.from),
+  to: Array.isArrayNonEmpty(group.to),
+  complete,
+})).pipe(
+  Match.when({ from: true, to: true }, () => 'both' as const),
+  Match.when({ complete: false }, () => 'uncertain' as const),
+  Match.when({ from: true }, () => 'fromOnly' as const),
+  Match.orElse(() => 'toOnly' as const),
+);
 
-  if (!complete) return 'uncertain';
-
-  return group.from.length ? 'fromOnly' : 'toOnly';
-}
+const advisoryCoverage = Match.fn((from: PackageVulnerabilities, to: PackageVulnerabilities) => ({
+  from: from.status,
+  to: to.status,
+})).pipe(
+  Match.when({ from: 'available', to: 'available' }, () => 'available' as const),
+  Match.when({ from: 'unavailable', to: 'unavailable' }, () => 'unavailable' as const),
+  Match.orElse(() => 'partial' as const),
+);
 
 function compareAdvisories(from: PackageVulnerabilities, to: PackageVulnerabilities): AdvisoryComparison {
   const complete = from.status === 'available' && to.status === 'available';
 
   const result: AdvisoryComparison = {
-    status: complete
-      ? 'available'
-      : from.status === 'unavailable' && to.status === 'unavailable'
-        ? 'unavailable'
-        : 'partial',
+    status: advisoryCoverage(from, to),
     coverage: { from: from.status, to: to.status },
-    reasons: [],
+    reasons: Array.filterMap(
+      [
+        ['from', from],
+        ['to', to],
+      ] as const,
+      ([side, evidence]) =>
+        evidence.status === 'available'
+          ? Result.failVoid
+          : Result.succeed(`${side} advisory coverage ${evidence.status}; absence is not proof of resolution`),
+    ),
     fromOnly: [],
     both: [],
     toOnly: [],
     uncertain: [],
   };
 
-  for (const [side, evidence] of [
-    ['from', from],
-    ['to', to],
-  ] as const) {
-    if (evidence.status !== 'available')
-      result.reasons.push(`${side} advisory coverage ${evidence.status}; absence is not proof of resolution`);
-  }
+  return Array.reduce(groupAdvisories(from, to), result, (comparison, group) => {
+    comparison[advisoryCategory(group, complete)].push(group);
 
-  for (const group of groupAdvisories(from, to)) result[advisoryCategory(group, complete)].push(group);
-
-  return result;
+    return comparison;
+  });
 }
 
 function compareSizes(from: ComparisonVersion, to: ComparisonVersion): PackageComparison['sizes'] {
   const oldSize = unpackedSize(from);
   const newSize = unpackedSize(to);
-  const bundleReasons: string[] = [];
 
   // Missing dependencies change what was measured. Do not present those builds as comparable.
-  for (const build of [from.bundleSize, to.bundleSize]) {
-    if (build.status === 'available' && build.ignoredMissingDependencies?.length) {
-      bundleReasons.push('Provider build omitted dependencies; estimates are not comparable');
-      break;
-    }
-  }
+  const bundleReasons = Array.some([from.bundleSize, to.bundleSize], (build) => {
+    if (build.status !== 'available') return false;
+    const ignored = build.ignoredMissingDependencies;
+
+    return ignored != null && Array.isReadonlyArrayNonEmpty(ignored);
+  })
+    ? ['Provider build omitted dependencies; estimates are not comparable']
+    : [];
 
   return {
     unpacked: {

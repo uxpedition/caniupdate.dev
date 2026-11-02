@@ -1,8 +1,24 @@
 import { createHash } from 'node:crypto';
 
-import { Cause, Data, Effect, Layer, Predicate, Result, Schema } from 'effect';
+import {
+  Array,
+  Cause,
+  Data,
+  Effect,
+  HashSet,
+  Iterable,
+  Layer,
+  Match,
+  MutableHashMap,
+  Option,
+  Predicate,
+  Result,
+  Schema,
+  String,
+} from 'effect';
 import { LanguageModel, Prompt } from 'effect/ai';
 import { FetchHttpClient, HttpClient } from 'effect/http';
+import type { HttpClientError, HttpClientResponse } from 'effect/http';
 
 import { BriefingBulletSchema } from '../../../shared/comparison/briefing/briefing.defs';
 import type {
@@ -27,11 +43,47 @@ const INLINE_URL_PATTERN = /(?:^|[^A-Za-z0-9_])(?:[a-z][a-z0-9+.-]*:(?=\S)|\/\/|
 
 const CHAT_COMPLETIONS_SUFFIX = '/chat/completions';
 
+const hasChatCompletionsSuffix = String.endsWith(CHAT_COMPLETIONS_SUFFIX);
+
+const removeChatCompletionsSuffix = String.slice(0, -CHAT_COMPLETIONS_SUFFIX.length);
+
+const stripIpv6Brackets = String.replace(/^\[|\]$/g, '');
+
+const isLoopbackHostname = Schema.is(Schema.Literals(['localhost', '127.0.0.1', '::1']));
+
+const isNonBlank = (value: string): boolean => String.trim(value) !== '';
+
+const isInlineUrl = Schema.is(Schema.String.check(Schema.isPattern(INLINE_URL_PATTERN)));
+
+const isBoundedBulletText = Schema.is(Schema.String.check(Schema.isMaxCodePoints(MAX_BULLET_TEXT)));
+
+const isValidCitationCount = Schema.is(
+  Schema.Number.check(Schema.isBetween({ minimum: 1, maximum: MAX_EVIDENCE_NUMBERS })),
+);
+
+// Historical stored kinds remain valid; run this typed policy after shape decoding and packet indexing.
+const generatedBulletPolicy = Schema.makeFilter(
+  (bullet: BriefingBullet) =>
+    bullet.kind !== 'coverage' &&
+    isNonBlank(bullet.text) &&
+    isBoundedBulletText(bullet.text) &&
+    !isInlineUrl(bullet.text) &&
+    isValidCitationCount(bullet.evidenceNumbers.length) &&
+    HashSet.size(HashSet.fromIterable(bullet.evidenceNumbers)) === bullet.evidenceNumbers.length,
+);
+
+const generatedBulletOptions = {};
+
 const BriefingContentSchema = Schema.Struct({
   bullets: Schema.Array(BriefingBulletSchema).check(Schema.isMinLength(MIN_BULLETS), Schema.isMaxLength(MAX_BULLETS)),
 });
 
 const BriefingContentJsonSchema = Schema.fromJsonString(BriefingContentSchema);
+
+const decodeBriefingContent = Schema.decodeUnknownEffect(BriefingContentJsonSchema, {
+  errors: 'all',
+  onExcessProperty: 'error',
+});
 
 export type BriefingConfig =
   | { readonly status: 'not-configured' }
@@ -44,13 +96,6 @@ const BriefingInvalidResponseError = Data.TaggedError('BriefingInvalidResponseEr
 
 type BriefingInvalidResponseError = InstanceType<typeof BriefingInvalidResponseError>;
 
-const BriefingResponseTooLargeError = Data.TaggedError('BriefingResponseTooLargeError')<{
-  readonly actual: number;
-  readonly limit: number;
-}>;
-
-type BriefingResponseTooLargeError = InstanceType<typeof BriefingResponseTooLargeError>;
-
 const unavailable = (reason: BriefingUnavailableReason): PackageBriefing => ({
   status: 'unavailable',
   reason,
@@ -58,47 +103,41 @@ const unavailable = (reason: BriefingUnavailableReason): PackageBriefing => ({
   sources: [],
 });
 
+// Node crypto and JSON serialization define the persisted digest bytes; neither may normalize the decoded packet.
 const sha256 = (value: string): string => createHash('sha256').update(value, 'utf8').digest('hex');
 
 // The D1 key of a decoded evidence packet. Retrieval timestamps, model, key, and prompt never enter the digest, so a
 // paid response stays a hit. Callers validate the packet against `BriefingEvidenceSchema` before hashing.
 export const briefingEvidenceHash = (value: BriefingEvidence): string => sha256(JSON.stringify(value));
 
+const keepNonBlank = Option.filter(isNonBlank);
+
 const nonBlankEnvironmentValue = (value: string | undefined): string | undefined =>
-  value !== undefined && value.trim() !== '' ? value : undefined;
+  Option.fromUndefinedOr(value).pipe(keepNonBlank, Option.getOrUndefined);
 
-const isAllowedEndpoint = (rawEndpoint: string): boolean => {
-  if (rawEndpoint.trim() !== rawEndpoint) return false;
+const isAllowedEndpoint = Match.type<URL>().pipe(
+  Match.when({ protocol: 'https:' }, (url) => url.hostname !== ''),
+  Match.when({ protocol: 'http:' }, (url) => isLoopbackHostname(stripIpv6Brackets(String.toLowerCase(url.hostname)))),
+  Match.orElse(() => false),
+);
 
-  let endpoint: URL;
+const selectProviderBaseUrl = Result.map((url: URL) => {
+  if (url.username !== '' || url.password !== '' || url.hash !== '') return undefined;
 
-  try {
-    endpoint = new URL(rawEndpoint);
-  } catch {
-    return false;
-  }
+  if (!isAllowedEndpoint(url) || url.search !== '' || !hasChatCompletionsSuffix(url.pathname)) return undefined;
 
-  if (endpoint.username !== '' || endpoint.password !== '' || endpoint.hash !== '') return false;
+  return `${url.origin}${removeChatCompletionsSuffix(url.pathname)}`;
+});
 
-  if (endpoint.protocol === 'https:') return endpoint.hostname !== '';
-
-  if (endpoint.protocol !== 'http:') return false;
-
-  const hostname = endpoint.hostname.toLowerCase().replace(/^\[|\]$/g, '');
-
-  return hostname === 'localhost' || hostname === '127.0.0.1' || hostname === '::1';
-};
+const noProviderBaseUrl = Result.getOrElse(() => undefined);
 
 // The provider client appends `/chat/completions` to the base URL, so the configured endpoint must be the complete
 // URL for that route. Query parameters cannot be carried through the client and are rejected instead of dropped.
 const chatCompletionsBaseUrl = (endpoint: string): string | undefined => {
-  if (!isAllowedEndpoint(endpoint)) return undefined;
+  if (String.trim(endpoint) !== endpoint) return undefined;
 
-  const url = new URL(endpoint);
-
-  if (url.search !== '' || !url.pathname.endsWith(CHAT_COMPLETIONS_SUFFIX)) return undefined;
-
-  return `${url.origin}${url.pathname.slice(0, -CHAT_COMPLETIONS_SUFFIX.length)}`;
+  // URL owns platform parsing/canonicalization, including loopback spellings and encoded paths.
+  return Result.try(() => new URL(endpoint)).pipe(selectProviderBaseUrl, noProviderBaseUrl);
 };
 
 // The provider settings boundary reads these three names, and it accepts any environment-shaped bag because its
@@ -112,6 +151,17 @@ export type BriefingEnvironment =
     }
   | Readonly<Record<string, string | undefined>>;
 
+const configFromValues = Match.type<readonly [string | undefined, string | undefined, string | undefined]>().pipe(
+  Match.when([undefined, undefined, undefined], (): BriefingConfig => ({ status: 'not-configured' })),
+  Match.when([Match.defined, Match.defined, Match.defined], ([endpoint, apiKey, model]): BriefingConfig =>
+    Option.match(Option.fromUndefinedOr(chatCompletionsBaseUrl(endpoint)), {
+      onNone: () => ({ status: 'invalid-config' }) as const,
+      onSome: (apiUrl) => ({ status: 'configured', value: { apiUrl, apiKey, model } }) as const,
+    }),
+  ),
+  Match.orElse((): BriefingConfig => ({ status: 'invalid-config' })),
+);
+
 // Parsing is a pure boundary so absence and partial configuration keep their sanitized statuses instead of falling
 // through to a provider call.
 export const readBriefingConfig = (env: BriefingEnvironment): BriefingConfig => {
@@ -119,60 +169,35 @@ export const readBriefingConfig = (env: BriefingEnvironment): BriefingConfig => 
   const apiKey = nonBlankEnvironmentValue(env.AI_BRIEFING_API_KEY);
   const model = nonBlankEnvironmentValue(env.AI_BRIEFING_MODEL);
 
-  if (endpoint === undefined && apiKey === undefined && model === undefined) return { status: 'not-configured' };
-
-  if (endpoint === undefined || apiKey === undefined || model === undefined) return { status: 'invalid-config' };
-
-  const apiUrl = chatCompletionsBaseUrl(endpoint);
-
-  if (apiUrl === undefined) return { status: 'invalid-config' };
-
-  return {
-    status: 'configured',
-    value: { apiUrl, apiKey, model },
-  };
+  return configFromValues([endpoint, apiKey, model]);
 };
 
 const invalidResponse = (): BriefingInvalidResponseError => new BriefingInvalidResponseError({});
 
-const isValidBullet = (bullet: BriefingBullet, numbers: ReadonlySet<number>): boolean => {
-  // Stored snapshots retain their original kinds; fresh generations contain comparison insights only.
-  if (
-    bullet.kind === 'coverage' ||
-    bullet.text.trim() === '' ||
-    Array.from(bullet.text).length > MAX_BULLET_TEXT ||
-    INLINE_URL_PATTERN.test(bullet.text)
-  ) {
-    return false;
-  }
+const classifyInvalidContent = Effect.mapError(invalidResponse);
 
-  return (
-    bullet.evidenceNumbers.length >= 1 &&
-    bullet.evidenceNumbers.length <= MAX_EVIDENCE_NUMBERS &&
-    new Set(bullet.evidenceNumbers).size === bullet.evidenceNumbers.length &&
-    bullet.evidenceNumbers.every((number) => numbers.has(number))
-  );
-};
-
-const decodeContent = (
+const decodeContent = Effect.fnUntraced(function* (
   content: string,
   evidence: BriefingEvidence,
-): Effect.Effect<readonly BriefingBullet[], BriefingInvalidResponseError> =>
-  Effect.gen(function* () {
-    // Malformed JSON, missing or excess keys, and out-of-range bullet counts all reject as one invalid response.
-    const decoded = yield* Schema.decodeUnknownEffect(BriefingContentJsonSchema)(content, {
-      errors: 'all',
-      onExcessProperty: 'error',
-    }).pipe(Effect.mapError(() => invalidResponse()));
+): Effect.fn.Return<readonly BriefingBullet[], BriefingInvalidResponseError> {
+  // Index sources before generation policy, without decoding a second copy of each bullet.
+  const decoded = yield* decodeBriefingContent(content).pipe(classifyInvalidContent);
 
-    const numbers = new Set(evidence.sources.map((source) => source.number));
+  const numbers = HashSet.fromIterable(Iterable.map(evidence.sources, (source) => source.number));
 
-    if (!decoded.bullets.every((bullet) => isValidBullet(bullet, numbers))) {
-      return yield* Effect.fail(invalidResponse());
-    }
+  if (
+    !Array.every(
+      decoded.bullets,
+      (bullet) =>
+        generatedBulletPolicy.run(bullet, BriefingBulletSchema.ast, generatedBulletOptions) === undefined &&
+        Array.every(bullet.evidenceNumbers, (number) => HashSet.has(numbers, number)),
+    )
+  ) {
+    return yield* Effect.fail(invalidResponse());
+  }
 
-    return decoded.bullets;
-  });
+  return decoded.bullets;
+});
 
 /**
  * The response keeps the cited sources plus coverage and renumbers them from zero, so the evidence index reads
@@ -181,43 +206,66 @@ const decodeContent = (
  */
 type ResponseEvidence = { readonly bullets: readonly BriefingBullet[]; readonly sources: readonly BriefingSource[] };
 
+const missingCitedEvidenceNumber = (): Error =>
+  new Error('A cited evidence number is missing from the response sources');
+
 const collectResponseEvidence = (
   bullets: readonly BriefingBullet[],
   sources: readonly BriefingSource[],
 ): ResponseEvidence => {
-  const referenced = new Set(bullets.flatMap((bullet) => bullet.evidenceNumbers));
-  const kept = sources.filter((source) => source.kind === 'coverage' || referenced.has(source.number));
-  const displayNumbers = new Map(kept.map((source, position) => [source.number, position]));
+  const referenced = HashSet.fromIterable(Iterable.flatMap(bullets, (bullet) => bullet.evidenceNumbers));
+  const kept = Array.filter(sources, (source) => source.kind === 'coverage' || HashSet.has(referenced, source.number));
+
+  const displayNumbers = MutableHashMap.fromIterable(
+    Iterable.map(kept, (source, position) => [source.number, position] as const),
+  );
 
   const renumber = (numbers: readonly number[]): number[] =>
-    numbers.map((number) => {
-      const display = displayNumbers.get(number);
-
-      if (display === undefined) throw new Error('A cited evidence number is missing from the response sources');
-
-      return display;
-    });
+    Array.map(numbers, (number) =>
+      Option.getOrThrowWith(MutableHashMap.get(displayNumbers, number), missingCitedEvidenceNumber),
+    );
 
   return {
-    bullets: bullets.map((bullet) => ({ ...bullet, evidenceNumbers: renumber(bullet.evidenceNumbers) })),
-    sources: kept.map((source, position) => ({ ...source, number: position })),
+    bullets: Array.map(bullets, (bullet) => ({ ...bullet, evidenceNumbers: renumber(bullet.evidenceNumbers) })),
+    sources: Array.map(kept, (source, position) => ({ ...source, number: position })),
   };
 };
 
 // Provider decoding failures surface as `AiError` with an `InvalidOutputError` reason; local citation and shape
 // failures use this module's own tags. Everything else, including HTTP status failures, stays a provider error.
-const isInvalidProviderOutput = (cause: unknown): boolean => {
-  if (
-    Predicate.isTagged(cause, 'BriefingInvalidResponseError') ||
-    Predicate.isTagged(cause, 'BriefingResponseTooLargeError')
-  ) {
-    return true;
-  }
+const isInvalidProviderOutput = Match.type<unknown>().pipe(
+  Match.when(Predicate.isTagged('BriefingInvalidResponseError'), () => true),
+  Match.when(Predicate.isTagged('BriefingResponseTooLargeError'), () => true),
+  Match.when(
+    Predicate.isTagged('AiError'),
+    (cause) => 'reason' in cause && Predicate.isTagged(cause.reason, 'InvalidOutputError'),
+  ),
+  Match.orElse(() => false),
+);
 
-  if (!Predicate.isTagged(cause, 'AiError')) return false;
+const briefingFailure = Match.type<unknown>().pipe(
+  Match.when(Cause.isTimeoutError, () => unavailable('timeout')),
+  Match.when(isInvalidProviderOutput, () => unavailable('invalid-response')),
+  Match.orElse(() => unavailable('provider-error')),
+);
 
-  return 'reason' in cause && Predicate.isTagged(cause.reason, 'InvalidOutputError');
-};
+const briefingResult = Result.match({
+  onSuccess: (briefing: PackageBriefing) => briefing,
+  onFailure: briefingFailure,
+});
+
+const retryInvalidOutput = Effect.retry({ times: 1, while: isInvalidProviderOutput });
+
+const generationDeadline = Effect.timeout(REQUEST_TIMEOUT);
+
+const projectBriefingResult = Effect.map(briefingResult);
+
+const manualRedirects = Effect.provideService(FetchHttpClient.RequestInit, { redirect: 'manual' });
+
+const boundProviderClient = HttpClient.transform(
+  (effect: Effect.Effect<HttpClientResponse.HttpClientResponse, HttpClientError.HttpClientError>, httpRequest) =>
+    Effect.flatMap(effect, (response) => readBoundedResponse(httpRequest, response)),
+);
 
 type BriefingRequest = {
   readonly config: BriefingProviderTarget;
@@ -225,20 +273,16 @@ type BriefingRequest = {
   readonly session: string;
 };
 
-const requestBriefing = (request: BriefingRequest): Effect.Effect<PackageBriefing, never, HttpClient.HttpClient> =>
-  Effect.gen(function* () {
+const requestBriefing = Effect.fnUntraced(
+  function* (request: BriefingRequest) {
     const prompt = Prompt.make([
       { role: 'system', content: SYSTEM_PROMPT },
-      { role: 'user', content: [...USER_PROMPT_LINES, JSON.stringify(request.evidence)].join('\n\n') },
+      { role: 'user', content: Array.join(Array.append(USER_PROMPT_LINES, JSON.stringify(request.evidence)), '\n\n') },
     ]);
 
     const client = yield* HttpClient.HttpClient;
 
-    const boundedClient = client.pipe(
-      HttpClient.transform((effect, httpRequest) =>
-        Effect.flatMap(effect, (response) => readBoundedResponse(httpRequest, response)),
-      ),
-    );
+    const boundedClient = boundProviderClient(client);
 
     const provider = providerLayer(request.config, request.session).pipe(
       Layer.provide(Layer.succeed(HttpClient.HttpClient, boundedClient)),
@@ -246,10 +290,7 @@ const requestBriefing = (request: BriefingRequest): Effect.Effect<PackageBriefin
 
     // Regenerate once on invalid output; reuse the evidence and prompt, never feed rejected text back to the model.
     return yield* Effect.gen(function* () {
-      const response = yield* LanguageModel.generateText({ prompt }).pipe(
-        Effect.provide(provider),
-        Effect.provideService(FetchHttpClient.RequestInit, { redirect: 'manual' }),
-      );
+      const response = yield* LanguageModel.generateText({ prompt }).pipe(Effect.provide(provider), manualRedirects);
 
       if (response.finishReason !== 'stop') return yield* Effect.fail(invalidResponse());
 
@@ -262,20 +303,12 @@ const requestBriefing = (request: BriefingRequest): Effect.Effect<PackageBriefin
         bullets: evidence.bullets,
         sources: evidence.sources,
       } satisfies PackageBriefing;
-    }).pipe(Effect.retry({ times: 1, while: isInvalidProviderOutput }));
-  }).pipe(
-    Effect.timeout(REQUEST_TIMEOUT),
-    Effect.result,
-    Effect.map((result) => {
-      if (Result.isSuccess(result)) return result.success;
-
-      if (Cause.isTimeoutError(result.failure)) return unavailable('timeout');
-
-      if (isInvalidProviderOutput(result.failure)) return unavailable('invalid-response');
-
-      return unavailable('provider-error');
-    }),
-  );
+    }).pipe(retryInvalidOutput);
+  },
+  generationDeadline,
+  Effect.result,
+  projectBriefingResult,
+);
 
 // The provider generation boundary: an already-validated packet plus an explicit target. It touches no D1 binding and
 // reads no ambient configuration, so a background job can reuse it verbatim.

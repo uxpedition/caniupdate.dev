@@ -6,6 +6,8 @@
  * credential is a configuration error, not a silently ignored part of a URL.
  */
 
+import { Match, Option, Result, Schema, String } from 'effect';
+
 export const PRODUCTION_SITE_ORIGIN = 'https://caniupdate.dev';
 
 export type SiteOriginParse =
@@ -13,47 +15,53 @@ export type SiteOriginParse =
   | { readonly ok: false; readonly reason: string };
 
 /** This machine's own address as the URL parser writes it: `localhost`, dotted IPv4, or bracketed IPv6. */
-const LOCAL_HOSTNAME = /^(?:localhost|\[[0-9a-f:.]+\]|\d{1,3}(?:\.\d{1,3}){3})$/;
+const isLocalHostname = Schema.is(
+  Schema.String.check(Schema.isPattern(/^(?:localhost|\[[0-9a-f:.]+\]|\d{1,3}(?:\.\d{1,3}){3})$/)),
+);
+
+const withoutQueryOrFragment = String.replace(/[?#][\s\S]*$/, '');
 
 /** Why `url` cannot serve as a public origin, or `undefined` when it can. */
-const originRejection = (url: URL): string | undefined => {
-  if (url.username !== '' || url.password !== '') {
-    return 'must not contain credentials';
-  }
+const originRejection = Match.type<URL>().pipe(
+  Match.when(
+    (url) => url.username !== '' || url.password !== '',
+    () => 'must not contain credentials',
+  ),
+  Match.when(
+    (url) => url.pathname !== '/' || url.search !== '' || url.hash !== '',
+    () => 'must be an origin without a path, query, or fragment',
+  ),
+  // Plain http is meaningful for local dev addresses, but public hostnames require https.
+  Match.when(
+    (url) => url.protocol !== 'https:' && !(url.protocol === 'http:' && isLocalHostname(url.hostname)),
+    () => 'must use https, or http for a local address',
+  ),
+  Match.orElse(() => undefined),
+);
 
-  if (url.pathname !== '/' || url.search !== '' || url.hash !== '') {
-    return 'must be an origin without a path, query, or fragment';
-  }
+const parsedOrigin = Result.match({
+  onFailure: (): SiteOriginParse => ({
+    ok: false,
+    reason: 'must be an absolute URL, for example https://caniupdate.dev',
+  }),
+  onSuccess: (url: URL): SiteOriginParse =>
+    Option.match(Option.fromUndefinedOr(originRejection(url)), {
+      onNone: () => ({ ok: true, origin: url.origin }),
+      onSome: (reason) => ({ ok: false, reason }),
+    }),
+});
 
-  // Plain http is meaningful for a dev runtime served on this machine's own address — the loopback alias, or the LAN or
-  // Tailscale IP literal a laptop opens — but never for a public hostname, which must be https.
-  if (url.protocol !== 'https:' && !(url.protocol === 'http:' && LOCAL_HOSTNAME.test(url.hostname))) {
-    return 'must use https, or http for a local address';
-  }
+const parseOriginCandidate = Match.type<string>().pipe(
+  Match.when('', (): SiteOriginParse => ({ ok: false, reason: 'is not set' })),
+  // URL parsing is the platform primitive; origin acceptance remains the policy above.
+  Match.orElse((candidate): SiteOriginParse => parsedOrigin(Result.try(() => new URL(candidate)))),
+);
 
-  return undefined;
-};
+const originOrEmpty = Option.getOrElse(() => '');
 
 /** The normalized origin in `value`, or why `value` cannot serve as one. */
-export const parseSiteOrigin = (value: string | undefined): SiteOriginParse => {
-  const candidate = value?.trim() ?? '';
-
-  if (candidate === '') {
-    return { ok: false, reason: 'is not set' };
-  }
-
-  let url: URL;
-
-  try {
-    url = new URL(candidate);
-  } catch {
-    return { ok: false, reason: 'must be an absolute URL, for example https://caniupdate.dev' };
-  }
-
-  const rejection = originRejection(url);
-
-  return rejection === undefined ? { ok: true, origin: url.origin } : { ok: false, reason: rejection };
-};
+export const parseSiteOrigin = (value: string | undefined): SiteOriginParse =>
+  parseOriginCandidate(String.trim(originOrEmpty(Option.fromUndefinedOr(value))));
 
 /**
  * The absolute address of `path` under `origin`. The path is assigned rather than concatenated so the URL parser
@@ -63,7 +71,7 @@ export const parseSiteOrigin = (value: string | undefined): SiteOriginParse => {
 export const absoluteUrl = (origin: string, path: string): string => {
   const url = new URL(origin);
 
-  url.pathname = path.split(/[?#]/, 1)[0] ?? path;
+  url.pathname = withoutQueryOrFragment(path);
 
   return url.href;
 };

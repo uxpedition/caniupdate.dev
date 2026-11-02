@@ -4,7 +4,9 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
 
-import { Log, LogLevel, Miniflare, type V4FetchHandler } from 'miniflare';
+import { Log, LogLevel, Miniflare, Response, type V4FetchHandler } from 'miniflare';
+
+import type { EvidenceRequest } from '../index';
 
 const execFileAsync = promisify(execFile);
 
@@ -17,6 +19,7 @@ async function bundleEvidence() {
     await execFileAsync(process.execPath, [
       'node_modules/wrangler/bin/wrangler.js',
       'deploy',
+      'workers/evidence/test/metadata.worker.ts',
       '--dry-run',
       '--config',
       'workers/evidence/wrangler.jsonc',
@@ -37,11 +40,13 @@ async function bundleEvidence() {
   }
 }
 
-/** Runs the production PackageEvidence class; only its external HTTP provider is replaced. */
+/** Runs the production PackageEvidence class with a test-only cache-entry signal and a replaced HTTP provider. */
 export async function openMetadataFixture(provider: V4FetchHandler, packageName = '@scope/example') {
   bundle ??= bundleEvidence();
   const modules = await bundle;
   const state = await mkdtemp(join(tmpdir(), 'metadata-worker-state-'));
+  let cacheEntries = 0;
+  const waiters = new Map<number, () => void>();
 
   const createRuntime = () =>
     new Miniflare({
@@ -54,13 +59,25 @@ export async function openMetadataFixture(provider: V4FetchHandler, packageName 
             name: 'metadata-test',
             compatibilityDate: '2026-09-25',
             compatibilityFlags: ['nodejs_compat'],
-            manifest: { mainModule: 'index.js', modules },
+            manifest: { mainModule: 'metadata.worker.js', modules },
             env: {
               PACKAGE_EVIDENCE: { type: 'durable-object', worker: 'metadata-test', exportName: 'PackageEvidence' },
             },
             exports: { PackageEvidence: { type: 'durable-object', storage: 'sqlite' } },
           },
-          dev: { outboundService: { type: 'fetcher', handler: provider } },
+          dev: {
+            outboundService: {
+              type: 'fetcher',
+              handler: (request, ...args) => {
+                if (request.url !== 'https://metadata-fixture.invalid/cache-entered') return provider(request, ...args);
+                cacheEntries += 1;
+                waiters.get(cacheEntries)?.();
+                waiters.delete(cacheEntries);
+
+                return new Response('ok');
+              },
+            },
+          },
         },
       ],
     });
@@ -68,10 +85,19 @@ export async function openMetadataFixture(provider: V4FetchHandler, packageName 
   let runtime = createRuntime();
 
   return {
-    async request(input = { packageName }) {
+    async waitForCacheEntries(count: number) {
+      if (cacheEntries >= count) return;
+      const { promise, resolve } = Promise.withResolvers<void>();
+      waiters.set(count, resolve);
+      await promise;
+    },
+    async request(
+      input: Pick<EvidenceRequest, 'packageName'> | EvidenceRequest = { packageName },
+      path: '/metadata' | '/measurements' = '/metadata',
+    ) {
       const namespace = await runtime.getDurableObjectNamespace('PACKAGE_EVIDENCE', 'metadata-test');
 
-      return namespace.get(namespace.idFromName(packageName)).fetch('https://package-evidence/metadata', {
+      return namespace.get(namespace.idFromName(packageName)).fetch(`https://package-evidence${path}`, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify(input),

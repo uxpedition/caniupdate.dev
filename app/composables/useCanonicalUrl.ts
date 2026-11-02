@@ -1,10 +1,5 @@
-import { Schema } from 'effect';
-
 import { computed, useRoute, useRuntimeConfig } from '#imports';
-import { comparisonIdentityPath, substantiveSearch } from '#shared/site/comparisonRouteIdentity';
-import { absoluteUrl } from '#shared/site/siteUrl';
-
-const isString = Schema.is(Schema.String);
+import { canonicalUrl } from '~/utils/sitePresentation';
 
 /**
  * The absolute address of the current route under the configured public origin, or `undefined` when this session has
@@ -16,19 +11,6 @@ export const useCanonicalUrl = () => {
   const route = useRoute();
   const siteUrl = useRuntimeConfig().public.siteUrl;
 
-  return computed(() => {
-    if (siteUrl === '') return undefined;
-
-    const fullPath = route.fullPath.split('#', 1)[0] ?? route.path;
-    const search = fullPath.includes('?') ? fullPath.slice(fullPath.indexOf('?')) : '';
-    const { packageName, versionPair } = route.params;
-    const [from = '', to = ''] = isString(versionPair) ? versionPair.split('...') : [];
-
-    const path =
-      route.name === 'packageName-versionPair' && isString(packageName)
-        ? comparisonIdentityPath(packageName, from, to)
-        : route.path;
-
-    return `${absoluteUrl(siteUrl, path)}${substantiveSearch(search)}`;
-  });
+  // Vue computed must synchronously read the reactive route to track navigation dependencies.
+  return computed(() => canonicalUrl(siteUrl, route));
 };

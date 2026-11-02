@@ -66,6 +66,16 @@ describe('declaration comparison rules', () => {
     expect(compareDeclarations(from, from)).toMatchObject({ exports: { changed: false }, types: { changed: false } });
   });
 
+  it('does not treat JavaScript-only fallback branches as type declarations', () => {
+    const from = version({ moduleFormat: { exports: { '.': [{ import: './old.js' }, null] } } });
+    const to = version({ moduleFormat: { exports: { '.': [{ import: './new.js' }, null] } } });
+
+    expect(compareDeclarations(from, to)).toMatchObject({
+      exports: { changed: true },
+      types: { changed: false, from: { exports: null }, to: { exports: null } },
+    });
+  });
+
   it('compares declarations from manifest fields without measurement evidence', () => {
     const from = {
       name: 'example-package',

@@ -1,5 +1,5 @@
 import type * as Cloudflare from '@cloudflare/workers-types';
-import { Schema } from 'effect';
+import { flow, Match, Number, Option, Result, Schema, String, Struct } from 'effect';
 
 import type {
   AvailablePackageBriefing,
@@ -7,7 +7,10 @@ import type {
   BriefingUnavailableReason,
 } from '../../shared/comparison/briefing/briefing.defs';
 import type { BriefingJobEvent, BriefingSubmission } from '../../shared/comparison/briefing/briefingJob.defs';
-import type { TraceContext } from '../../shared/telemetry/traceContext.defs';
+import {
+  BriefingJobMessageSchema,
+  BriefingJobRecordSchema,
+} from '../../shared/comparison/briefing/briefingJobState.defs';
 import type { BriefingJob } from './job';
 import type { BriefingFlowCorrelation } from './jobTrace';
 
@@ -15,21 +18,10 @@ import type { BriefingFlowCorrelation } from './jobTrace';
 export const JOB_KEY = 'job';
 
 /** The Queue message is a pointer, never evidence; the object owns the immutable packet. */
-export type BriefingJobMessage = { readonly hash: string; readonly generationId: number };
+export type BriefingJobMessage = typeof BriefingJobMessageSchema.Type;
 
 /** Pending packet/context are discarded at settlement; generation and fencing remain correctness state. */
-export type JobRecord = {
-  readonly hash: string;
-  readonly generationId: number;
-  readonly revision: number;
-  readonly state: 'queued' | 'running' | 'available' | 'unavailable';
-  readonly dispatchAttempts: number;
-  traceContext?: TraceContext;
-  packet?: BriefingEvidence;
-  leaseUntil?: number;
-  fence?: number;
-  reason?: BriefingUnavailableReason;
-};
+export type JobRecord = typeof BriefingJobRecordSchema.Type;
 
 export type WritableJobRecord = { -readonly [K in keyof JobRecord]: JobRecord[K] };
 
@@ -59,23 +51,52 @@ export class BriefingSubmissionError extends Error {
   }
 }
 
+/** Corruption is a storage failure, never a miss. Schema errors can contain private packet text: discard them. */
+export const decodeJobRecord = flow(
+  Schema.decodeUnknownResult(Schema.UndefinedOr(BriefingJobRecordSchema)),
+  Result.getOrThrowWith(() => new BriefingSubmissionError('cache-error')),
+);
+
 export type TerminalOutcome =
   | { readonly state: 'available'; readonly briefing: AvailablePackageBriefing }
   | { readonly state: 'unavailable'; readonly reason: BriefingUnavailableReason };
 
+const setTerminalReason = Match.fn((outcome: TerminalOutcome, _settled: WritableJobRecord) => outcome).pipe(
+  Match.when({ state: 'unavailable' }, ({ reason }, _outcome, settled) => {
+    settled.reason = reason;
+  }),
+  Match.orElse(() => undefined),
+);
+
+const pendingStatus = Match.type<JobRecord['state']>().pipe(
+  Match.when('running', () => 'running' as const),
+  Match.orElse(() => 'queued' as const),
+);
+
+const stripTrailingSlashes = String.replace(/\/+$/, '');
+
+const TERMINAL_RECORD_FIELDS = ['hash', 'generationId', 'revision', 'state', 'dispatchAttempts'] as const;
+
+const SUBMISSION_IDENTITY_FIELDS = ['packageName', 'from', 'to'] as const;
+
+const reasonOrCacheError = Option.getOrElse(() => 'cache-error' as const);
+
 /** A terminal record preserves correctness state and deliberately discards the pending packet, trace, and lease. */
 export const terminalJobRecord = (record: JobRecord, outcome: TerminalOutcome): JobRecord => {
-  const settled: WritableJobRecord = {
-    hash: record.hash,
-    generationId: record.generationId,
-    revision: record.revision + 1,
-    state: outcome.state,
-    dispatchAttempts: record.dispatchAttempts,
-  };
+  const settled: WritableJobRecord = Struct.pick(record, TERMINAL_RECORD_FIELDS);
 
-  if (record.fence !== undefined) settled.fence = record.fence;
+  settled.revision = Number.increment(record.revision);
+  settled.state = outcome.state;
 
-  if (outcome.state === 'unavailable') settled.reason = outcome.reason;
+  Option.fromUndefinedOr(record.fence).pipe(
+    Option.match({
+      onNone: () => undefined,
+      onSome: (fence) => {
+        settled.fence = fence;
+      },
+    }),
+  );
+  setTerminalReason(outcome, settled);
 
   return settled;
 };
@@ -97,7 +118,7 @@ export type BriefingQueueDelivery = {
 export const unavailableEvent = (record: JobRecord): BriefingJobEvent => ({
   status: 'unavailable',
   revision: record.revision,
-  reason: record.reason ?? 'cache-error',
+  reason: Option.fromNullishOr(record.reason).pipe(reasonOrCacheError),
 });
 
 /** The envelope for a submission still queued or running, addressed by the events URL of the public Worker. */
@@ -106,12 +127,12 @@ export const pendingSubmission = (
   evidence: BriefingEvidence,
   publicUrl: string,
 ): BriefingSubmission => ({
-  status: record.state === 'running' ? 'running' : 'queued',
+  status: pendingStatus(record.state),
   packageName: evidence.packageName,
   from: evidence.from,
   to: evidence.to,
   hash: record.hash,
-  eventsUrl: `${publicUrl.replace(/\/+$/, '')}/api/briefings/${record.hash}/events`,
+  eventsUrl: `${stripTrailingSlashes(publicUrl)}/api/briefings/${record.hash}/events`,
   revision: record.revision,
 });
 
@@ -119,28 +140,15 @@ export const pendingSubmission = (
 export const availableSubmission = (
   evidence: BriefingEvidence,
   briefing: AvailablePackageBriefing,
-): BriefingSubmission => ({
-  status: 'available',
-  packageName: evidence.packageName,
-  from: evidence.from,
-  to: evidence.to,
-  briefing,
-});
+): BriefingSubmission =>
+  Object.assign(Struct.pick(evidence, SUBMISSION_IDENTITY_FIELDS), {
+    status: 'available' as const,
+    briefing,
+  });
 
-// The Queue is an internal wake-up channel, so a body that is not a job pointer is dropped rather than retried: it
-// could only address an object with no evidence and no generation.
-const JobMessageSchema = Schema.Struct({
-  hash: Schema.String.check(Schema.isPattern(/^[0-9a-f]{64}$/, { expected: '64 lowercase hexadecimal characters' })),
-  generationId: Schema.Natural,
-});
-
-const decodeJobMessage = Schema.decodeUnknownSync(JobMessageSchema, { errors: 'all' });
+const decodeJobMessage = Schema.decodeUnknownOption(BriefingJobMessageSchema, { errors: 'all' });
 
 /** The decoded pointer, or undefined. The Queue body is decoded once and only the decoded value is used after this. */
 export function decodeQueueJob<Body>(body: Body): BriefingJobMessage | undefined {
-  try {
-    return decodeJobMessage(body);
-  } catch {
-    return undefined;
-  }
+  return Option.getOrUndefined(decodeJobMessage(body));
 }

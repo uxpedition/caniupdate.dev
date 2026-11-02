@@ -12,7 +12,63 @@ The browser sends only a package name and two version selectors to Nuxt's `POST 
 
 The route does not derive comparison facts, read D1, call the model, or accept a browser-supplied packet. The [packet builder](../../server/comparison/briefing/evidence/build.ts) packages comparisons already computed on the server, plus selected release/changelog material.
 
+The Nuxt submission route uses Effect to select request and response outcomes. It admits the request
+before validating route parameters and then query values. Evidence resolves before the private service
+is selected.
+
+An available result returns status `200` without reading `Origin` or `Host`. Pending work returns
+status `202` and changes only `eventsUrl`, using the existing socket host policy. Native RPC cleanup
+and strict shared-schema decoding remain separate from these decisions.
+
+Advisory summaries use synchronous Effect data utilities. They keep the existing comparison groups in
+`fromOnly`, `both`, `toOnly`, then `uncertain` order, with the from side before the to side. Source URLs
+keep their first occurrence and omit empty strings. The builder does not modify the comparison.
+
+Available advisory summaries include only the ID, URL, detail status, summary and severity. Publication
+and modification times, aliases, references and affected-version ranges stay out of these summaries.
+Missing summaries and severity lists stay absent in JSON; declared empty values remain present.
+Unavailable detail records keep their ID, URL and status without invented details. Incomplete coverage
+remains uncertainty, including when the opposite side reports zero matches.
+
 The [packer](../../server/comparison/briefing/evidence/packing.ts) selects sources by priority. It limits the packet to 48 KiB of UTF-8 and 64 sources, puts coverage last, and records omitted or truncated material as coverage and gaps. The shared schema checks the same byte limit and consecutive source numbers starting at 1. Changelog/release excerpts are capped at 4 KiB; coverage and gap detail is bounded too.
+
+Maintainer excerpts use synchronous Effect string, collection, and optional-value operations. Changelog
+sections keep their heading and fenced-code rules and select exact versions newer than the from version,
+up to and including the to version. Sorting retains native locale comparison and stable ties; only exact
+version-and-text matches merge, with URLs kept in first-seen order. Fitting excerpts use one bounded
+whole-text encoding; longer excerpts stop at the first overflowing code point and retain original
+surrogate code units. Release callbacks finish before documents are read, and every document is projected
+before parsing callbacks begin. Repository documents precede published documents in one owned array;
+changelog records extend the owned release array before sorting. Section text folds directly from the
+shared document lines without a separate selected-line array, preserving full text before excerpt limits.
+Candidate objects, URL lists and counters belong to each build, without changing its inputs or catching
+callback errors.
+Fixed fence and heading-match operators are reused across documents; only callbacks that depend on the
+current heading or selection are created during parsing.
+
+Coverage text, reason lists, gaps, and source numbering use synchronous Effect data utilities without
+starting a runtime. Text limits keep complete Unicode code points and use the platform UTF-8 encoder,
+including its replacement of lone surrogates when counting bytes. Input records and lists are not modified.
+
+Reason lists keep the first occurrence of each nonempty original string before truncation. Different
+originals may therefore retain identical bounded text. Lists stop at the first item that would exceed
+their total byte budget, rather than skipping it to admit later items. Coverage keeps the original
+omitted and truncated counts separately from its bounded source-ID lists.
+
+The builder also composes gap reasons with synchronous Effect data utilities. Release-note reasons,
+coverage status and missing-body details come first, followed by from-version details, to-version
+details, advisory reasons and size reasons. It adds the category prefix before keeping at most
+512 UTF-8 bytes, then removes duplicates of that bounded text. An empty provider reason therefore
+still keeps its category prefix. Gap prefixes stop at the first overflowing code point, preserve
+surrogate pairs and retain lone surrogate code units while counting their encoded replacement bytes.
+Fitting gaps use one whole-text encoding after a bounded UTF-16 length check. Longer gaps
+scan only the prefix needed for the byte limit, without encoding the whole input.
+
+Admission uses synchronous Effect Result, Option, and data operations. A complete packet keeps its input
+source order. Otherwise, sources are considered in ascending priority with original ties preserved.
+As with native subtraction-based sorting, a NaN priority difference is a tie, including equal infinities.
+Rejecting an oversized source leaves room for smaller facts. Omitted IDs retain insertion order, including
+when a rejected ID is removed and added again. Identity failures remain ordinary synchronous errors.
 
 This evidence concerns the package itself. It is not the consumer application's dependency tree, a runtime test, or an actual application bundle measurement.
 
@@ -94,7 +150,9 @@ Other decision records explain the path:
 - `briefing.queue.decision`: acknowledgment versus retry, and malformed/stale/duplicate work. No Queue bodies or hashes.
 - `briefing.job.recovery`: meaningful lease/reconciliation decisions. Alarm `hit`, `miss`, and `failure` describe the D1 lookup at the recorded revision. They do not claim the alarm won terminal settlement; only `briefing.job.settled` records its durable cause.
 
-The Worker-local [state/protocol model](../../workers/briefing/jobState.ts) constructs records/envelopes. [Dispatch ownership](../../workers/briefing/jobDispatch.ts) separates synchronized bookkeeping from sending.
+The Worker-local [state/protocol model](../../workers/briefing/jobState.ts) constructs records/envelopes with synchronous Effect data utilities. Terminal records retain hash, generation, dispatch attempts and any fencing token, including zero. They advance the revision once and drop packet, trace context, lease and prior failure reason. Only an unavailable outcome supplies a terminal reason; available content stays in D1.
+
+Public submission envelopes select comparison identity explicitly rather than copying the private packet. Queue decoding drops malformed pointers and removes extra fields from valid ones. [Dispatch ownership](../../workers/briefing/jobDispatch.ts) separates synchronized bookkeeping from sending.
 
 Diagnostics are best effort. No network flush is awaited while the job lock is held. Logging cannot change Queue acknowledgments or provider-call counts. Filter console/OTLP by `linkedTraceId` to connect these records to the independent generation root and its submitters.
 
@@ -103,6 +161,21 @@ Diagnostics are best effort. No network flush is awaited while the job lock is h
 The [durable ownership decision](adrs/durable-briefing-ownership.md) explains why work continues after a viewer leaves, and why uncertain provider outcomes do not automatically trigger another paid call.
 
 Each hash has one SQLite-backed DO record. Queued/running records retain the immutable, bounded packet. Queue messages contain only `{ hash, generationId }`, never evidence, prompts, or credentials.
+
+Every durable record read uses the [shared state schema](../../shared/comparison/briefing/briefingJobState.defs.ts).
+The storage API's `undefined` result means no record. Corrupt job data, including `null`, fails with the
+fixed `cache-error` reason instead of replacing the record or starting a new generation.
+
+Historical records may omit the packet, context, lease, fence, and reason. Zero fencing values remain valid.
+Malformed diagnostic context is discarded, including context with undeclared fields. It never prevents
+otherwise valid work; a pending job can attach a new context under the existing lock.
+
+[Submission](../../workers/briefing/jobSubmission.ts), admission, dispatch, and
+[generation and recovery](../../workers/briefing/jobLifecycle.ts) use Effect workflows.
+The lifecycle owns D1 reconciliation, lease claims, fenced results, and terminal publication.
+The job object keeps native storage and socket callbacks. A small native adapter preserves
+the Worker APIs' Promise scheduling and original errors. The lock records the next queued section before
+awaiting the current one and always releases it in `finally`.
 
 A lock serializes acceptance, lease claims, and terminal commits. The network generation call runs outside the lock. Generation IDs reject old Queue messages. Revisions increase so the browser can discard stale snapshots.
 
@@ -158,6 +231,10 @@ Concurrent writers for one hash therefore use the first stored validated success
 
 The [typed schema](../../shared/db/briefingSchema.ts) keys rows by evidence hash. [Generated migrations](../../migrations/) preserve text JSON/timestamps, explicit nullability, and SQLite's timestamp default. Drizzle supplies the typed D1 insert/select batch. Effect Schema validation and tagged read/write/corruption failures stay separate.
 
+Generation, citation projection, store validation and row selection use Effect workflows. Native JSON
+and cryptography preserve the packet's identity bytes. Small native Promise adapters retain SDK
+scheduling and internal failure causes; public service failures remain sanitized.
+
 The DO keeps terminal state and revision, not another canonical briefing copy. Available snapshots read D1 again.
 
 These ordering rules keep different failures distinct:
@@ -181,6 +258,9 @@ A generation requests a JSON object with one to five bullets. The [decoder](../.
 
 Inline URLs/URI schemes, generated coverage bullets, missing citations, malformed JSON, and non-`stop` output are invalid. The response body is limited to 128 KiB while reading. Valid results retain cited sources plus coverage and renumber them from zero for display. Rejected text is not sent back to the model.
 
+These restrictions apply to fresh model output. Existing D1 successes use the shared available-response
+schema, without retroactively applying generation-only rules to historical content.
+
 Invalid output gets one fresh attempt using the same packet and prompt. One 75-second deadline covers both attempts, reading, and decoding:
 
 - Second invalid result: `invalid-response`.
@@ -201,6 +281,9 @@ Any OpenRouter budget is a separate external provider cap. The application has n
 
 The public Worker in [`workers/briefing/index.ts`](../../workers/briefing/index.ts) serves only `GET /api/briefings/{64 lowercase hex}/events` as a WebSocket upgrade. A WebSocket keeps a connection open so the server can send job updates.
 
+Effect workflows own route admission, Queue classification, and snapshot decisions.
+Native adapters preserve request and RPC Promise behavior and synchronous socket send/close.
+
 Request rules are:
 
 - `POST`: `405`.
@@ -208,7 +291,7 @@ Request rules are:
 - Matching path without an upgrade: `426`.
 - Missing or unapproved Origin: `403`.
 
-`BRIEFING_ALLOWED_ORIGIN` is a comma-separated list. Whitespace is trimmed, then each origin is compared byte-for-byte. An empty/unset list allows none. This gate controls browser origins, not user/session authorization.
+`BRIEFING_ALLOWED_ORIGIN` is a comma-separated list. Synchronous Effect string and collection utilities split it, trim whitespace and remove empty entries without changing order or removing duplicates. Each origin is compared byte-for-byte, without URL normalization or wildcard matching. An empty/unset list allows none. This gate controls browser origins, not user/session authorization.
 
 The path can read only the named job. It cannot create jobs, enqueue work, generate, or read the evidence packet.
 
@@ -222,13 +305,23 @@ It prefers the request Origin's hostname, then Host, and changes only the socket
 
 The [browser query](../../app/composables/packageBriefingQueryOptions.ts) uses trimmed package/from/to as its key. On a cache miss, its client function submits one POST with query-level retries disabled. SSR may fill the same key from a validated D1 success, but never invokes that function.
 
+The query composes submission, response validation, the single resubmission, and result handling with Effect.
+Every successful POST response must pass the shared `BriefingSubmissionSchema` with strict excess-field rejection
+before the query uses it. Malformed envelopes and undeclared nested fields fail with a sanitized error, without
+opening a socket or retrying. Schema details and rejected payloads do not reach the page or telemetry.
+Vue Query keeps ordinary decoded data and remains the owner of caching, loading, errors, and hydration.
+
 After a sanitized `503`, the client waits 250 ms and makes exactly one more POST. Other errors surface immediately; a second refusal ends the query. This narrow retry can rejoin the same hash-addressed job after an ambiguous response. A `200` needs no socket. A `202` publishes the initial queued/running state and follows its socket URL.
 
 A `429` never resubmits automatically. The notes panel distinguishes new-generation exhaustion from general request exhaustion and offers manual retry. Successful facts remain usable. Remount and network reconnect do not automatically retry failed comparison queries.
 
 The provider's bounded invalid-output retry is still part of one accepted generation. It does not consume a second acceptance allowance.
 
-The browser strictly decodes socket frames. It starts with the submission's revision and ignores any frame at or below the highest seen revision, including delayed frames from earlier connections.
+The browser composes JSON decoding, the strict shared socket decoder, and status projection with reusable Effect
+Schema, Option, and Match programs. Non-text messages and malformed or off-protocol frames fail the query.
+Reading the native message's `data` property stays outside parse-error recovery.
+The follower starts with the submission's revision and ignores any frame at or below the highest seen revision,
+including delayed frames from earlier connections.
 
 New queued/running revisions update visible status. An available frame returns the briefing. An unavailable frame returns an unavailable briefing without removing factual comparison data. Invalid frames fail the query rather than being ignored.
 

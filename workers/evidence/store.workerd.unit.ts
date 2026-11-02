@@ -99,6 +99,58 @@ async function seedLegacyCache(fixture: EvidenceCacheFixture): Promise<void> {
 }
 
 describe('evidence cache in real SQLite workerd storage', () => {
+  it('loads a native Promise value without reading its own throwing then accessor', async () => {
+    await withFixture(async (fixture) => {
+      const result = await fixture.call({
+        operation: 'load',
+        key: 'native-await',
+        value: 'loaded native value',
+        ttlMs: null,
+        cacheable: true,
+        validation: 'string',
+        nativeThenFailure: true,
+      });
+
+      expect(result).toEqual({ ok: true, value: 'loaded native value', loaderCalls: 1 });
+    });
+  }, 120_000);
+
+  it('passes the same fulfilled object to cacheability before resolving it again', async () => {
+    await withFixture(async (fixture) => {
+      const result = await fixture.call({ operation: 'native-completion', stage: 'opaque' });
+
+      expect(result).toEqual({
+        ok: true,
+        value: {
+          events: ['caller:returned', 'cacheable'],
+          result: { ok: true, value: 'loaded', sameReference: true },
+          retry: 'retry',
+        },
+        loaderCalls: 0,
+      });
+    });
+  });
+
+  it.each(['after-populate', 'after-cleanup', 'hit'] as const)(
+    'preserves original native completion errors at %s',
+    async (stage) => {
+      await withFixture(async (fixture) => {
+        const result = await fixture.call({ operation: 'native-completion', stage });
+
+        expect(result).toMatchObject({
+          ok: true,
+          value: { result: { ok: false, originalErrorIdentity: true } },
+        });
+
+        if (stage === 'hit') {
+          expect(result).toMatchObject({ value: { events: ['value:then', 'caller:returned'] } });
+        } else {
+          expect(result).toMatchObject({ value: { retry: 'retry' } });
+        }
+      });
+    },
+  );
+
   it('preserves fresh and cached values when a diagnostic observer fails', async () => {
     await withFixture(async (fixture) => {
       const fresh = await fixture.call({
@@ -288,6 +340,63 @@ describe('evidence cache in real SQLite workerd storage', () => {
       });
 
       expect(hit).toEqual({ ok: true, value, loaderCalls: 1 });
+    });
+  });
+
+  it('preserves astral characters across persisted chunk boundaries and restart', async () => {
+    await withFixture(async (fixture) => {
+      const units = Math.floor((128 * 1024) / 3);
+      const value = 'a'.repeat(units - 2) + '😀' + '界'.repeat(units - 2) + '🛰️' + 'z'.repeat(units + 7);
+
+      const command = {
+        operation: 'load',
+        key: 'astral-boundaries',
+        value,
+        ttlMs: null,
+        cacheable: true,
+        validation: 'string',
+      } as const;
+
+      expect(await fixture.call(command)).toEqual({ ok: true, value, loaderCalls: 1 });
+
+      const chunks = decodeSqlChunkRows(
+        await fixture.exec(
+          'SELECT chunk_index, payload FROM evidence_chunks WHERE key = ? ORDER BY chunk_index',
+          command.key,
+        ),
+      );
+
+      expect(chunks.map((row) => row.payload).join('')).toBe(JSON.stringify(value));
+
+      for (const chunk of chunks) {
+        expect(Buffer.byteLength(chunk.payload, 'utf8')).toBeLessThanOrEqual(128 * 1024);
+      }
+
+      expect(await fixture.call({ ...command, value: 'replacement' })).toEqual({ ok: true, value, loaderCalls: 1 });
+      await fixture.restart();
+      expect(await fixture.call({ ...command, value: 'replacement' })).toEqual({ ok: true, value, loaderCalls: 0 });
+    });
+  });
+
+  it.each(['sync', 'rejected'] as const)('allows a new load after a %s loader failure', async (loaderFailure) => {
+    await withFixture(async (fixture) => {
+      const command = {
+        operation: 'load' as const,
+        key: `loader-retry-${loaderFailure}`,
+        value: 'retried',
+        ttlMs: null,
+        cacheable: true,
+        validation: 'string' as const,
+      };
+
+      expect(await fixture.call({ ...command, loaderFailure })).toMatchObject({ ok: false, loaderCalls: 1 });
+      expect(await fixture.exec('SELECT key FROM evidence_records WHERE key = ?', command.key)).toEqual([]);
+      expect(await fixture.call(command)).toEqual({ ok: true, value: 'retried', loaderCalls: 2 });
+      expect(await fixture.call({ ...command, value: 'unused' })).toEqual({
+        ok: true,
+        value: 'retried',
+        loaderCalls: 2,
+      });
     });
   });
 
@@ -568,6 +677,28 @@ describe('evidence cache in real SQLite workerd storage', () => {
       expect(result.ok).toBe(false);
 
       if (result.ok) throw new Error('Corrupt cached evidence unexpectedly loaded');
+      expect(result.error._tag).toBe('EvidenceStorageCorruptionError');
+      expect(result.loaderCalls).toBe(0);
+    });
+  });
+
+  it('rejects a binary chunk without coercing it into cached JSON or calling the loader', async () => {
+    await withFixture(async (fixture) => {
+      await fixture.exec("INSERT INTO evidence_records VALUES ('binary-chunk', NULL, 1, 5)");
+      await fixture.exec("INSERT INTO evidence_chunks VALUES ('binary-chunk', 0, X'226f6c6422')");
+
+      const result = await fixture.call({
+        operation: 'load',
+        key: 'binary-chunk',
+        value: 'loader must not refresh corruption',
+        ttlMs: null,
+        cacheable: true,
+        validation: 'string',
+      });
+
+      expect(result.ok).toBe(false);
+
+      if (result.ok) throw new Error('Binary cached evidence unexpectedly loaded');
       expect(result.error._tag).toBe('EvidenceStorageCorruptionError');
       expect(result.loaderCalls).toBe(0);
     });

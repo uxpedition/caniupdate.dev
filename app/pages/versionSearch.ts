@@ -1,79 +1,86 @@
+import { Array, Number, Predicate, Schema, String, pipe } from 'effect';
+
 import type { SelectOption } from '~/components/form/select.defs';
 
-const NUMERIC_TERM_PATTERN = /^[\d.]+$/;
+const isNumericTerm = Schema.is(Schema.String.check(Schema.isPattern(/^[\d.]+$/)));
 
-const NUMERIC_SEGMENT_PATTERN = /^\d+$/;
+const isNumericSegment = Schema.is(Schema.String.check(Schema.isPattern(/^\d+$/)));
+
+const NUMERIC_SEGMENT_SEPARATOR = /[.-]/;
+
+const filterNumericSegments = Array.filter<string>(isNumericSegment);
+
+const joinNumericSegments = Array.join('.');
 
 const numericSkeleton = (text: string) =>
-  text
-    .split(/[.-]/)
-    .filter((segment) => NUMERIC_SEGMENT_PATTERN.test(segment))
-    .join('.');
+  pipe(String.split(text, NUMERIC_SEGMENT_SEPARATOR), filterNumericSegments, joinNumericSegments);
 
-const termRank = (text: string, term: string): number | null => {
-  const target = NUMERIC_TERM_PATTERN.test(term) ? numericSkeleton(text) : text;
+const createTermRank = (term: string) => {
+  const numeric = isNumericTerm(term);
+  const startsWithTerm = String.startsWith(term);
+  const includesDotTerm = String.includes(`.${term}`);
+  const includesDashTerm = String.includes(`-${term}`);
+  const includesTerm = String.includes(term);
 
-  if (target.startsWith(term)) {
-    return 0;
-  }
+  return (text: string): number | null => {
+    const target = numeric ? numericSkeleton(text) : text;
 
-  let index = target.indexOf(term, 1);
+    if (startsWithTerm(target)) {
+      return 0;
+    }
 
-  while (index !== -1) {
-    const boundary = target[index - 1];
-
-    if (boundary === '.' || boundary === '-') {
+    if (includesDotTerm(target) || includesDashTerm(target)) {
       return 1;
     }
 
-    index = target.indexOf(term, index + 1);
-  }
-
-  return text.includes(term) ? 2 : null;
+    return includesTerm(text) ? 2 : null;
+  };
 };
 
-const optionTermRank = (option: SelectOption, term: string): number | null => {
-  const labelRank = termRank(option.label.toLowerCase(), term);
+const optionTermRank = (option: SelectOption, termRank: (text: string) => number | null): number | null => {
+  const labelRank = termRank(String.toLowerCase(option.label));
 
-  if (option.description === undefined) {
+  if (Predicate.isUndefined(option.description)) {
     return labelRank;
   }
 
-  const descriptionRank = termRank(option.description.toLowerCase(), term);
+  const descriptionRank = termRank(String.toLowerCase(option.description));
 
-  if (labelRank === null || descriptionRank === null) {
-    return labelRank ?? descriptionRank;
+  if (Predicate.isNull(labelRank) || Predicate.isNull(descriptionRank)) {
+    return Predicate.isNull(labelRank) ? descriptionRank : labelRank;
   }
 
-  return Math.min(labelRank, descriptionRank);
+  return Number.min(labelRank, descriptionRank);
 };
 
 export const filterVersionOptions = (options: readonly SelectOption[], rawTerm: string): readonly SelectOption[] => {
-  const term = rawTerm.trim().toLowerCase();
+  const term = pipe(rawTerm, String.trim, String.toLowerCase);
 
-  if (term.length === 0) {
+  if (String.isEmpty(term)) {
     return options;
   }
 
-  const prefixMatches: SelectOption[] = [];
-  const segmentMatches: SelectOption[] = [];
-  const otherMatches: SelectOption[] = [];
+  const termRank = createTermRank(term);
 
-  for (const option of options) {
-    const rank = optionTermRank(option, term);
+  const matches = Array.reduce(
+    options,
+    { prefix: Array.empty<SelectOption>(), segment: Array.empty<SelectOption>(), other: Array.empty<SelectOption>() },
+    (groups, option) => {
+      const rank = optionTermRank(option, termRank);
 
-    if (rank === null) {
-      continue;
-    }
+      if (Predicate.isNull(rank)) return groups;
 
-    if (rank === 0) {
-      prefixMatches.push(option);
-    } else if (rank === 1) {
-      segmentMatches.push(option);
-    } else {
-      otherMatches.push(option);
-    }
-  }
+      if (Number.Equivalence(rank, 0)) {
+        groups.prefix.push(option);
+      } else if (Number.Equivalence(rank, 1)) {
+        groups.segment.push(option);
+      } else if (Number.Equivalence(rank, 2)) {
+        groups.other.push(option);
+      }
 
-  return [...prefixMatches, ...segmentMatches, ...otherMatches];
+      return groups;
+    },
+  );
+
+  return Array.flatten([matches.prefix, matches.segment, matches.other]);
 };

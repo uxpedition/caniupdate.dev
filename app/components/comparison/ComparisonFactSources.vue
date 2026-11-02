@@ -2,27 +2,14 @@
 import { computed } from 'vue';
 
 import type { PackageDeclarationsResponse, PackageMeasurementsResponse } from '#shared/comparison/comparison.defs';
+import { comparisonFactSources } from '~/components/comparison/comparisonEvidencePresentation';
 
 const props = defineProps<{
   declarations: PackageDeclarationsResponse;
   measurements: PackageMeasurementsResponse | undefined;
 }>();
 
-const versions = computed(() =>
-  (['from', 'to'] as const).map((side) => {
-    const version = props.declarations[side].version;
-    const measured = props.measurements?.[side];
-
-    return {
-      side,
-      label: side === 'from' ? 'Before' : 'After',
-      version,
-      versionUrl: `https://npmx.dev/package/${props.declarations.packageName.split('/').map(encodeURIComponent).join('/')}/v/${encodeURIComponent(version)}`,
-      bundle: measured?.bundleSize,
-      advisories: measured?.vulnerabilities.advisories ?? [],
-    };
-  }),
-);
+const versions = computed(() => comparisonFactSources(props.declarations, props.measurements));
 </script>
 
 <template>

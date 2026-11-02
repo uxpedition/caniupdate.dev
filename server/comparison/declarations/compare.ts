@@ -1,4 +1,4 @@
-import { Predicate, type Schema } from 'effect';
+import { Array, Equivalence, Iterable, MutableHashMap, Option, Predicate, Record, String, type Schema } from 'effect';
 
 import type {
   DeclaredPackageVersion,
@@ -12,52 +12,74 @@ import type {
 const isExportContainer = (value: Schema.Json): value is Schema.JsonObject | Schema.JsonArray =>
   Predicate.isObjectOrArray(value);
 
-// Keep object order for conditional exports and typesVersions: first matching conditions win.
-const equal = <T>(from: T, to: T): boolean => JSON.stringify(from) === JSON.stringify(to);
+// Native JSON text preserves conditional order and top-level undefined; structural equality does not.
+const equal = Equivalence.mapInput(Equivalence.strictEqual<string | undefined>(), JSON.stringify);
 
-const compareValue = <T>(from: T | undefined, to: T | undefined): ValueComparison<T> => ({
-  changed: !equal(from, to),
-  from: from ?? null,
-  to: to ?? null,
-  fromDeclared: from !== undefined,
-  toDeclared: to !== undefined,
-});
+const compareValue = <T>(from: T | undefined, to: T | undefined): ValueComparison<T> => {
+  const before = Option.fromUndefinedOr(from);
+  const after = Option.fromUndefinedOr(to);
 
-function compareDeclarationMaps<T>(from: ReadonlyMap<string, T>, to: ReadonlyMap<string, T>): DeclarationChange<T>[] {
-  const changes: DeclarationChange<T>[] = [];
+  return {
+    changed: !equal(from, to),
+    from: Option.getOrNull(before),
+    to: Option.getOrNull(after),
+    fromDeclared: Option.isSome(before),
+    toDeclared: Option.isSome(after),
+  };
+};
 
-  for (const name of [...new Set([...from.keys(), ...to.keys()])].sort()) {
-    const before = from.get(name);
-    const after = to.get(name);
+function compareDeclarationMaps<T>(
+  from: MutableHashMap.MutableHashMap<string, T>,
+  to: MutableHashMap.MutableHashMap<string, T>,
+): DeclarationChange<T>[] {
+  const names = MutableHashMap.empty<string, true>();
 
-    if (!equal(before, after))
-      changes.push({
-        name,
-        kind: before === undefined ? 'added' : after === undefined ? 'removed' : 'changed',
-        from: before ?? null,
-        to: after ?? null,
-      });
-  }
+  for (const name of Iterable.appendAll(MutableHashMap.keys(from), MutableHashMap.keys(to)))
+    MutableHashMap.set(names, name, true);
 
-  return changes;
+  // Sort the owned array in place: Effect's immutable sort would copy it again.
+  return Array.reduce(
+    Array.fromIterable(MutableHashMap.keys(names)).sort(),
+    Array.empty<DeclarationChange<T>>(),
+    (changes, name) => {
+      const before = Option.getOrUndefined(MutableHashMap.get(from, name));
+      const after = Option.getOrUndefined(MutableHashMap.get(to, name));
+
+      if (!equal(before, after))
+        changes.push({
+          name,
+          kind: before === undefined ? 'added' : after === undefined ? 'removed' : 'changed',
+          from: before ?? null,
+          to: after ?? null,
+        });
+
+      return changes;
+    },
+  );
 }
 
-function dependencies(version: DeclaredPackageVersion): Map<string, DependencyRequirement> {
-  const result = new Map<string, DependencyRequirement>();
+function dependencies(version: DeclaredPackageVersion): MutableHashMap.MutableHashMap<string, DependencyRequirement> {
+  const runtime = Record.reduce(
+    version.dependencies,
+    MutableHashMap.empty<string, DependencyRequirement>(),
+    (result, range, name) => MutableHashMap.set(result, name, { category: 'runtime', range }),
+  );
 
-  for (const [name, range] of Object.entries(version.dependencies)) result.set(name, { category: 'runtime', range });
-
-  for (const [name, range] of Object.entries(version.optionalDependencies))
-    result.set(name, { category: 'optional', range });
-
-  return result;
+  // npm optional dependencies override runtime declarations with the same name.
+  return Record.reduce(version.optionalDependencies, runtime, (result, range, name) =>
+    MutableHashMap.set(result, name, { category: 'optional', range }),
+  );
 }
 
 function peers(version: DeclaredPackageVersion) {
-  const optional = new Set(version.optionalPeers);
+  const optional = Array.reduce(version.optionalPeers, MutableHashMap.empty<string, true>(), (result, name) =>
+    MutableHashMap.set(result, name, true),
+  );
 
-  return new Map(
-    Object.entries(version.peerDependencies).map(([name, range]) => [name, { range, optional: optional.has(name) }]),
+  return Record.reduce(
+    version.peerDependencies,
+    MutableHashMap.empty<string, { range: string; optional: boolean }>(),
+    (result, range, name) => MutableHashMap.set(result, name, { range, optional: MutableHashMap.has(optional, name) }),
   );
 }
 
@@ -69,45 +91,61 @@ type Writable<T> = { -readonly [Key in keyof T]: T[Key] };
 
 type TypeDeclarationFields = Omit<Writable<TypeDeclaration>, 'exports'>;
 
+const MODULE_FIELDS = ['type', 'main', 'module'] as const;
+
+const TYPE_FIELDS = ['types', 'typings', 'typesVersions'] as const;
+
 function moduleDeclaration(version: DeclaredPackageVersion) {
-  const { type, main, module } = version.moduleFormat;
   const declaration: Writable<ModuleDeclaration> = {};
 
-  if (type !== undefined) declaration.type = type;
+  return Array.reduce(MODULE_FIELDS, declaration, (result, key) => {
+    const value = version.moduleFormat[key];
 
-  if (main !== undefined) declaration.main = main;
+    if (!Predicate.isUndefined(value)) result[key] = value;
 
-  if (module !== undefined) declaration.module = module;
-
-  return declaration;
+    return result;
+  });
 }
+
+const isVersionedTypeCondition = String.startsWith('types@');
 
 // Walks registry-declared conditional export JSON; objects and arrays both branch, scalars end the walk.
 function hasTypeCondition(value: Schema.Json): boolean {
   if (!isExportContainer(value)) return false;
 
-  return Object.entries(value).some(
-    ([key, child]) => key === 'types' || key.startsWith('types@') || hasTypeCondition(child),
+  return Array.some(
+    // Own-entry enumeration also accepts JSON arrays, unlike Effect Record's record-only signature.
+    Object.entries(value),
+    ([key, child]) => key === 'types' || isVersionedTypeCondition(key) || hasTypeCondition(child),
   );
 }
 
 function typeDeclaration(version: DeclaredPackageVersion) {
-  const { types, typings, typesVersions, exports } = version.moduleFormat;
-
   const declaration: TypeDeclarationFields = {};
 
-  if (types !== undefined) declaration.types = types;
+  const fields = Array.reduce(
+    TYPE_FIELDS,
+    declaration,
+    <Key extends (typeof TYPE_FIELDS)[number]>(result: TypeDeclarationFields, key: Key) => {
+      const value = version.moduleFormat[key];
 
-  if (typings !== undefined) declaration.typings = typings;
+      if (!Predicate.isUndefined(value)) result[key] = value;
 
-  if (typesVersions !== undefined) declaration.typesVersions = typesVersions;
+      return result;
+    },
+  );
 
-  return { ...declaration, exports: exports !== undefined && hasTypeCondition(exports) ? exports : null };
+  const exports = version.moduleFormat.exports;
+
+  // Complete the required field in place, last, without copying the selected fields into a second result.
+  return Object.assign(fields, {
+    exports: !Predicate.isUndefined(exports) && hasTypeCondition(exports) ? exports : null,
+  });
 }
 
 export function compareDeclarations(from: DeclaredPackageVersion, to: DeclaredPackageVersion): DeclarationComparison {
-  const oldLicenses = [...new Set(from.licenses)].sort();
-  const newLicenses = [...new Set(to.licenses)].sort();
+  const oldLicenses = Array.dedupe(from.licenses).sort();
+  const newLicenses = Array.dedupe(to.licenses).sort();
 
   return {
     dependencies: compareDeclarationMaps(dependencies(from), dependencies(to)),
@@ -120,12 +158,12 @@ export function compareDeclarations(from: DeclaredPackageVersion, to: DeclaredPa
       changed: !equal(oldLicenses, newLicenses),
       from: oldLicenses,
       to: newLicenses,
-      added: newLicenses.filter((license) => !oldLicenses.includes(license)),
-      removed: oldLicenses.filter((license) => !newLicenses.includes(license)),
+      added: Array.difference(newLicenses, oldLicenses),
+      removed: Array.difference(oldLicenses, newLicenses),
     },
     installScripts: compareDeclarationMaps(
-      new Map(Object.entries(from.installScriptCommands)),
-      new Map(Object.entries(to.installScriptCommands)),
+      MutableHashMap.fromIterable(Record.toEntries(from.installScriptCommands)),
+      MutableHashMap.fromIterable(Record.toEntries(to.installScriptCommands)),
     ),
   };
 }

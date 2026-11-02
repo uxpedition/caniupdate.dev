@@ -1,3 +1,6 @@
+import { Match, Option } from 'effect';
+import { constUndefined } from 'effect/Function';
+
 import { sanitizedErrorAttributes } from '#shared/telemetry/telemetryError';
 
 export type TelemetryErrorBody = 'runtime.error' | 'runtime.warning';
@@ -17,19 +20,36 @@ export type TelemetryErrorHookHandlers = {
   'app:chunkError': (options: { error: unknown }) => void;
 };
 
+// Native instanceof deliberately excludes Error-like and cross-realm objects at the Nuxt callback ABI.
+const originalError = Option.liftPredicate((cause: unknown): cause is Error => cause instanceof Error);
+
+const errorAttributes = Option.getOrElse((): TelemetryErrorAttributes => ({}));
+
+const errorBody = Match.type<'vue' | 'app' | 'chunk'>().pipe(
+  Match.when('chunk', () => 'runtime.warning' as const),
+  Match.orElse(() => 'runtime.error' as const),
+);
+
 export const createTelemetryErrorHooks = (report: TelemetryErrorReporter): TelemetryErrorHookHandlers => {
-  const capture = (body: TelemetryErrorBody, source: 'vue' | 'app' | 'chunk', cause: unknown): void => {
+  const capture = (source: 'vue' | 'app' | 'chunk', cause: unknown): void => {
     try {
-      const error = cause instanceof Error ? cause : undefined;
-      report(body, sanitizedErrorAttributes(source, error) ?? {}, source, error);
+      const error = Option.getOrUndefined(originalError(cause));
+      const attributes = errorAttributes(Option.fromUndefinedOr(sanitizedErrorAttributes(source, error)));
+      // Nuxt reporters are synchronous; no runner or scheduler may delay or escape this catch boundary.
+      report(errorBody(source), attributes, source, error);
     } catch {
       // Error telemetry must not alter Vue or Nuxt error handling.
     }
   };
 
+  const captureChunk = Option.match({
+    onNone: constUndefined,
+    onSome: (error: Error) => capture('chunk', error),
+  });
+
   return {
-    'vue:error': (error) => capture('runtime.error', 'vue', error),
-    'app:error': (error) => capture('runtime.error', 'app', error),
+    'vue:error': (error) => capture('vue', error),
+    'app:error': (error) => capture('app', error),
     'app:chunkError': (options) => {
       let error: unknown;
 
@@ -39,7 +59,7 @@ export const createTelemetryErrorHooks = (report: TelemetryErrorReporter): Telem
         return;
       }
 
-      if (error instanceof Error) capture('runtime.warning', 'chunk', error);
+      captureChunk(originalError(error));
     },
   };
 };

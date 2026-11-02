@@ -1,4 +1,4 @@
-import { Schema } from 'effect';
+import { Array as Arr, Iterable, Number as Num, Record as Rec, Schema, String as Str } from 'effect';
 
 import { MAX_DEPTH, MAX_NODES, MAX_RECORDS, MAX_STRING_LENGTH, MAX_TOTAL_STRING_LENGTH } from './telemetry.schema';
 
@@ -22,16 +22,35 @@ const isJsonArray = Schema.is(Schema.Array(Schema.Unknown));
 
 const isJsonContainer = Schema.is(Schema.Union([UnknownRecordSchema, Schema.Array(Schema.Unknown)]));
 
-const addStringLength = (state: BoundedState, value: string): boolean => {
-  state.stringLength += value.length;
+const isFiniteNumber = Schema.is(Schema.Finite);
 
-  return value.length <= MAX_STRING_LENGTH && state.stringLength <= MAX_TOTAL_STRING_LENGTH;
+const withinStringLength = Num.isLessThanOrEqualTo(MAX_STRING_LENGTH);
+
+const withinTotalStringLength = Num.isLessThanOrEqualTo(MAX_TOTAL_STRING_LENGTH);
+
+const exceedsRecordCount = Num.isGreaterThan(MAX_RECORDS);
+
+const exceedsKeyCount = Num.isGreaterThan(64);
+
+const exceedsKeyLength = Num.isGreaterThan(128);
+
+const exceedsNodeCount = Num.isGreaterThan(MAX_NODES);
+
+const exceedsDepth = Num.isGreaterThan(MAX_DEPTH);
+
+const addStringLength = (state: BoundedState, value: string): boolean => {
+  state.stringLength = Num.sum(state.stringLength, Str.length(value));
+
+  return withinStringLength(Str.length(value)) && withinTotalStringLength(state.stringLength);
 };
 
 const enqueueArray = (values: ReadonlyArray<unknown>, pending: Array<PendingValue>, depth: number): boolean => {
-  if (values.length > MAX_RECORDS) return false;
+  const count = Arr.length(values);
 
-  for (const value of values) pending.push({ value, depth });
+  // A hostile array proxy can report NaN; native `>` did not reject that length.
+  if (count === count && exceedsRecordCount(count)) return false;
+
+  Iterable.forEach(values, (value) => pending.push({ value, depth }));
 
   return true;
 };
@@ -42,24 +61,24 @@ const enqueueRecord = (
   depth: number,
   state: BoundedState,
 ): boolean => {
-  const keys = Object.keys(value);
+  const keys = Rec.keys(value);
 
-  if (keys.length > 64) return false;
+  if (exceedsKeyCount(Arr.length(keys))) return false;
 
-  for (const key of keys) {
-    if (key.length > 128 || !addStringLength(state, key)) return false;
+  return !Iterable.some(keys, (key) => {
+    if (exceedsKeyLength(Str.length(key)) || !addStringLength(state, key)) return true;
     const child = value[key];
 
     if (child !== undefined) pending.push({ value: child, depth });
-  }
 
-  return true;
+    return false;
+  });
 };
 
 const isBoundedPrimitive = (value: unknown, state: BoundedState): value is string | number | boolean | null => {
   if (isJsonString(value)) return addStringLength(state, value);
 
-  if (isJsonNumber(value)) return Number.isFinite(value);
+  if (isJsonNumber(value)) return isFiniteNumber(value);
 
   return value === null || isJsonBoolean(value);
 };
@@ -71,33 +90,36 @@ const enqueueChildren = (
   seen: WeakSet<object>,
   state: BoundedState,
 ): boolean => {
+  // Weak identity must not hash or inspect SDK objects (including getters and cycles).
   if (seen.has(value)) return false;
   seen.add(value);
 
   return isJsonArray(value) ? enqueueArray(value, pending, depth) : enqueueRecord(value, pending, depth, state);
 };
 
+// Keep the owned LIFO array in place: Effect's immutable array operations copy it.
+// The iterator only drains storage; the consumer owns admission and child scheduling.
+function* pendingValues(pending: Array<PendingValue>): Generator<PendingValue | undefined> {
+  while (Arr.isReadonlyArrayNonEmpty(pending)) yield pending.pop();
+}
+
 const isBoundedJson = (value: unknown): value is BoundedTelemetryValue => {
   const pending: Array<PendingValue> = [{ value, depth: 0 }];
   const seen = new WeakSet<object>();
   const state: BoundedState = { visited: 0, stringLength: 0 };
 
-  while (pending.length > 0) {
-    const current = pending.pop();
+  return !Iterable.some(pendingValues(pending), (current) => {
+    if (current === undefined) return true;
+    state.visited = Num.increment(state.visited);
 
-    if (current === undefined) return false;
-    state.visited++;
+    if (exceedsNodeCount(state.visited) || exceedsDepth(current.depth)) return true;
 
-    if (state.visited > MAX_NODES || current.depth > MAX_DEPTH) return false;
+    if (isBoundedPrimitive(current.value, state)) return false;
 
-    if (isBoundedPrimitive(current.value, state)) continue;
+    if (!isJsonContainer(current.value)) return true;
 
-    if (!isJsonContainer(current.value)) return false;
-
-    if (!enqueueChildren(current.value, pending, current.depth + 1, seen, state)) return false;
-  }
-
-  return true;
+    return !enqueueChildren(current.value, pending, Num.increment(current.depth), seen, state);
+  });
 };
 
 const BoundedTelemetryValueSchema = Schema.declare((value: unknown): value is BoundedTelemetryValue => {

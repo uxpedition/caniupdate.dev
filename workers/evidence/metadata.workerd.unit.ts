@@ -1,5 +1,3 @@
-import { setTimeout as delay } from 'node:timers/promises';
-
 import { Response } from 'miniflare';
 import { describe, expect, it } from 'vitest';
 
@@ -75,8 +73,8 @@ describe('shared package metadata in production PackageEvidence', () => {
       const first = fixture.request();
       await started;
       const second = fixture.request();
-      // Wait for the second request to reach the DO before releasing shared provider work.
-      await delay(50);
+      // Confirm both requests entered the real cache before releasing the failed provider response.
+      await fixture.waitForCacheEntries(2);
       release();
       const failures = await Promise.all([first, second]);
       expect(failures.map((response) => response.status)).toEqual([503, 503]);

@@ -1,44 +1,38 @@
 <script setup lang="ts">
 import { ChevronDown } from '@lucide/vue';
+import { Number as Num, Predicate } from 'effect';
 import { computed } from 'vue';
 
 import RowHelp from '~/components/comparison/RowHelp.vue';
 import { usePackageMetadataQuery } from '~/composables/usePackageMetadataQuery';
 
+import { isAvailableSurfaceSummary } from './packageSurface';
 import type { SurfaceComparison } from './packageSurface.defs';
-import { hasBundledTypesEvidence, typesPackageName, withExternalTypes } from './packageSurfaceBadges';
 import SurfaceDeclarations from './SurfaceDeclarations.vue';
 import SurfaceLoadingBadges from './SurfaceLoadingBadges.vue';
+import { externalTypesPackageName, surfaceRoot, surfaceVersionsWithExternalTypes } from './surfacePresentation';
 import SurfaceVersionTree from './SurfaceVersionTree.vue';
 
 const props = defineProps<{ surface: SurfaceComparison; open: boolean }>();
 
 defineEmits<{ toggle: [] }>();
 
-const root = computed(() => props.surface.entries.find((entry) => entry.key === '.'));
+const root = computed(() => surfaceRoot(props.surface.entries));
 
-const externalTypesName = computed(() => {
-  if (
-    !import.meta.client ||
-    [props.surface.from, props.surface.to].every((version) => hasBundledTypesEvidence(version.badges))
-  )
-    return null;
+const readRoot = () => root.value;
 
-  return typesPackageName(root.value?.path ?? '');
-});
+// Nuxt replaces this flag at compile time; SSR must not read the root or enable this client-only query.
+const externalTypesName = computed(() =>
+  import.meta.client ? externalTypesPackageName(props.surface, readRoot) : null,
+);
 
 const { data: externalTypesMetadata } = usePackageMetadataQuery(externalTypesName);
 
-const versions = computed(() =>
-  [props.surface.from, props.surface.to].map((version) => ({
-    ...version,
-    badges: withExternalTypes(
-      version.badges,
-      externalTypesMetadata.value?.name === externalTypesName.value ? externalTypesMetadata.value : null,
-      version.version,
-    ),
-  })),
-);
+const readMetadata = () => externalTypesMetadata.value;
+
+const readTypesName = () => externalTypesName.value;
+
+const versions = computed(() => surfaceVersionsWithExternalTypes(props.surface, readMetadata, readTypesName));
 </script>
 
 <template>
@@ -73,15 +67,15 @@ const versions = computed(() =>
       :key="index"
       class="border-b border-border/55 px-4 py-[15px] align-top wrap-anywhere max-[700px]:px-2 max-[700px]:py-3.5"
     >
-      <p :class="index === 0 ? 'text-muted-foreground' : 'font-medium'">
+      <p :class="Num.Equivalence(index, 0) ? 'text-muted-foreground' : 'font-medium'">
         {{
-          version.exportCount === null
+          Predicate.isNull(version.exportCount)
             ? 'Paths not listed'
-            : `${version.exportCount} ${version.exportCount === 1 ? 'path' : 'paths'} exported`
+            : `${version.exportCount} ${Num.Equivalence(version.exportCount, 1) ? 'path' : 'paths'} exported`
         }}
       </p>
       <p v-if="version.patternCount" class="mt-1 text-[11px] text-muted-foreground">
-        + {{ version.patternCount }} {{ version.patternCount === 1 ? 'path pattern' : 'path patterns' }}
+        + {{ version.patternCount }} {{ Num.Equivalence(version.patternCount, 1) ? 'path pattern' : 'path patterns' }}
       </p>
       <SurfaceLoadingBadges :badges="version.badges" class="mt-2" />
     </td>
@@ -90,32 +84,32 @@ const versions = computed(() =>
     <td colspan="3" class="px-0 pt-4 pb-5">
       <div class="mb-3 flex flex-wrap items-start gap-x-3 text-xs text-muted-foreground">
         <p
-          v-if="surface.summary.status === 'available'"
+          v-if="isAvailableSurfaceSummary(surface.summary)"
           class="flex flex-wrap gap-x-5 gap-y-1"
           aria-label="Export changes"
         >
           <span
             ><strong class="font-medium tabular-nums">{{ surface.summary.same }}</strong>
-            {{ surface.summary.same === 1 ? 'export is' : 'exports are' }} the same</span
+            {{ Num.Equivalence(surface.summary.same, 1) ? 'export is' : 'exports are' }} the same</span
           >
           <span
             ><strong class="font-medium tabular-nums">{{ surface.summary.added }}</strong> new
-            {{ surface.summary.added === 1 ? 'export' : 'exports' }}</span
+            {{ Num.Equivalence(surface.summary.added, 1) ? 'export' : 'exports' }}</span
           >
           <span
             ><strong class="font-medium tabular-nums">{{ surface.summary.removed }}</strong> removed
-            {{ surface.summary.removed === 1 ? 'export' : 'exports' }}</span
+            {{ Num.Equivalence(surface.summary.removed, 1) ? 'export' : 'exports' }}</span
           >
           <span
             ><strong class="font-medium tabular-nums">{{ surface.summary.changed }}</strong>
-            {{ surface.summary.changed === 1 ? 'export' : 'exports' }} changed</span
+            {{ Num.Equivalence(surface.summary.changed, 1) ? 'export' : 'exports' }} changed</span
           >
         </p>
         <p v-else>Change counts unavailable</p>
         <RowHelp
           label="Export changes"
           :explanation="
-            surface.summary.status === 'available'
+            isAvailableSurfaceSummary(surface.summary)
               ? 'Counts compare export declarations, including patterns, not verified APIs or files. Hover over, focus, or tap a path for loading examples and types.'
               : surface.summary.reason
           "

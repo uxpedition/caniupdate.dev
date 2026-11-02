@@ -1,4 +1,4 @@
-import type { Schema } from 'effect';
+import { Schema } from 'effect';
 import { describe, expect, it } from 'vitest';
 
 import type { BriefingEvidence } from '#shared/comparison/briefing/briefing.defs';
@@ -7,7 +7,13 @@ import type {
   PackageEvidenceResponse,
 } from '#shared/comparison/evidence/packageEvidence.defs';
 
-import { getBriefingEvidence, getPackageMeasurements } from './evidenceClient';
+import {
+  decodePackageEvidenceRequest,
+  getBriefingEvidence,
+  getPackageMeasurements,
+  getPackageMetadata,
+  PackageEvidenceClientError,
+} from './evidenceClient';
 
 const request = { packageName: 'minimist', from: '1.0.0', to: '2.0.0' };
 
@@ -37,6 +43,26 @@ const binding = (fetch: () => Promise<PackageEvidenceResponse>): PackageEvidence
 });
 
 describe('package evidence client failures', () => {
+  it('rejects invalid comparison input before selecting a missing binding', async () => {
+    const invalid = { ...request, from: '' };
+
+    expect(() => decodePackageEvidenceRequest(invalid)).toThrow(PackageEvidenceClientError);
+
+    for (const getter of [getBriefingEvidence, getPackageMeasurements]) {
+      const result = getter(undefined, invalid);
+
+      expect(result).toBeInstanceOf(Promise);
+      await expect(result).rejects.toMatchObject({ reason: 'protocol' });
+    }
+  });
+
+  it('rejects invalid metadata input with its raw schema error before selecting a missing binding', async () => {
+    const result = getPackageMetadata(undefined, 'invalid/package/name');
+
+    expect(result).toBeInstanceOf(Promise);
+    await expect(result).rejects.toBeInstanceOf(Schema.SchemaError);
+  });
+
   it('distinguishes a missing binding from a malformed remote response', async () => {
     await expect(getBriefingEvidence(undefined, request)).rejects.toMatchObject({ reason: 'binding-unavailable' });
     await expect(
@@ -107,6 +133,54 @@ describe('package evidence client failures', () => {
     ).rejects.toMatchObject({
       reason: 'protocol',
     });
+  });
+
+  it.each([
+    { name: 'measurements', read: (namespace: PackageEvidenceNamespace) => getPackageMeasurements(namespace, request) },
+    { name: 'briefing', read: (namespace: PackageEvidenceNamespace) => getBriefingEvidence(namespace, request) },
+    {
+      name: 'metadata',
+      read: (namespace: PackageEvidenceNamespace) => getPackageMetadata(namespace, request.packageName),
+    },
+  ])('creates independent protocol errors for separate $name decodes', async ({ read }) => {
+    const namespace = binding(async () => new Response('{'));
+    const first = await read(namespace).catch((cause: unknown) => cause);
+    const second = await read(namespace).catch((cause: unknown) => cause);
+
+    expect(first).toBeInstanceOf(PackageEvidenceClientError);
+    expect(second).toMatchObject({ reason: 'protocol' });
+    expect(first).not.toBe(second);
+  });
+
+  it('preserves a lock-release failure over a read failure and failed best-effort cancellation', async () => {
+    const releaseFailure = new PackageEvidenceClientError('upstream', 418);
+
+    const brokenResponse: PackageEvidenceResponse = {
+      ok: true,
+      status: 200,
+      headers: new Headers(),
+      body: {
+        cancel: async () => {},
+        getReader: () => ({
+          read: async () => {
+            throw new Error('read failed');
+          },
+          cancel: async () => {
+            throw new Error('cancel failed');
+          },
+          releaseLock: () => {
+            throw releaseFailure;
+          },
+        }),
+      },
+    };
+
+    await expect(
+      getPackageMeasurements(
+        binding(async () => brokenResponse),
+        request,
+      ),
+    ).rejects.toBe(releaseFailure);
   });
 
   it('rejects a structurally incomplete measurements envelope as a protocol failure', async () => {

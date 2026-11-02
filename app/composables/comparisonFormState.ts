@@ -1,3 +1,5 @@
+import { String } from 'effect';
+
 export interface ComparisonFormDraft {
   searchTerm: string;
   selectedPackage: string | null;
@@ -24,6 +26,7 @@ export interface ComparisonFormRelocation {
   source: FormBounds;
 }
 
+// Nuxt useState invokes this native initializer per owner; never share a mutable default draft.
 export const emptyComparisonFormDraft = (): ComparisonFormDraft => ({
   searchTerm: '',
   selectedPackage: null,
@@ -31,9 +34,11 @@ export const emptyComparisonFormDraft = (): ComparisonFormDraft => ({
   toVersionSelection: null,
 });
 
+// Native URI encoding keeps a scoped name in one segment and preserves malformed-surrogate URIError.
 export const comparisonPath = ({ packageName, fromVersion, toVersion }: ComparisonRouteIdentity): string =>
-  `/${encodeURIComponent(packageName)}/${fromVersion}...${toVersion}`;
+  String.concat(String.concat('/', encodeURIComponent(packageName)), `/${fromVersion}...${toVersion}`);
 
+// Vue observes these writes on the existing proxy, including their order; replacing/assigning a new draft differs.
 export const resetComparisonFormDraft = (draft: ComparisonFormDraft): void => {
   draft.fromVersionSelection = null;
   draft.toVersionSelection = null;

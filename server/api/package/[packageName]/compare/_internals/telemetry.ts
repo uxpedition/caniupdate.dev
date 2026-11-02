@@ -1,4 +1,4 @@
-import { Effect, Tracer } from 'effect';
+import { Effect, Match, Number as EffectNumber, Option, Predicate, Tracer } from 'effect';
 import { getRequestHeader } from 'h3';
 import type { H3Event } from 'h3';
 
@@ -10,6 +10,7 @@ import { parseTraceparent } from '#shared/telemetry/traceContext.defs';
 import type { TraceContext } from '#shared/telemetry/traceContext.defs';
 
 import { readServerTelemetryConfig } from '../../../../../telemetry/runtimeConfig';
+import type { ServerTelemetryConfig } from '../../../../../telemetry/runtimeConfig';
 import { PackageEvidenceClientError } from './evidenceClient';
 import type { PackageEvidenceRequest } from './evidenceClient';
 import { readComparisonRequest } from './request';
@@ -19,6 +20,28 @@ type ResolvedComparison = {
   readonly from: { readonly version: string };
   readonly to: { readonly version: string };
 };
+
+const isEvidenceClientError = (cause: unknown): cause is PackageEvidenceClientError =>
+  cause instanceof PackageEvidenceClientError;
+
+const evidenceFailureReason = Match.type<unknown>().pipe(
+  Match.when(isEvidenceClientError, (cause) => cause.reason),
+  Match.orElse(() => 'transport'),
+);
+
+const hasEvidenceStatus = Predicate.compose(
+  isEvidenceClientError,
+  (cause): cause is PackageEvidenceClientError & { readonly statusCode: number } => cause.statusCode !== undefined,
+);
+
+const evidenceFailureStatus = Match.type<unknown>().pipe(
+  // Keep the independent instance check, presence read, then live numeric read.
+  // Effect has no integer-floor helper; retain native floor rather than truncation or bounded division.
+  Match.when(hasEvidenceStatus, (cause) => `${Math.floor(EffectNumber.divideUnsafe(cause.statusCode, 100))}xx`),
+  Match.orElse(() => '5xx'),
+);
+
+const evidenceRequestSpan = Effect.withSpan('evidence.request', { kind: 'client' });
 
 /** A successful fetch is not completion until the owning client has decoded and matched its response. */
 export const tracedEvidenceRequest = <A>(
@@ -37,12 +60,9 @@ export const tracedEvidenceRequest = <A>(
             ...context,
             operation,
             outcome: 'failure',
-            reason: cause instanceof PackageEvidenceClientError ? cause.reason : 'transport',
-            statusClass:
-              cause instanceof PackageEvidenceClientError && cause.statusCode !== undefined
-                ? `${Math.floor(cause.statusCode / 100)}xx`
-                : '5xx',
-            durationMs: telemetryDecimal(Date.now() - started),
+            reason: evidenceFailureReason(cause),
+            statusClass: evidenceFailureStatus(cause),
+            durationMs: telemetryDecimal(EffectNumber.subtract(Date.now(), started)),
           }),
         ),
       ),
@@ -54,12 +74,12 @@ export const tracedEvidenceRequest = <A>(
         operation,
         outcome: 'success',
         statusClass: '2xx',
-        durationMs: telemetryDecimal(Date.now() - started),
+        durationMs: telemetryDecimal(EffectNumber.subtract(Date.now(), started)),
       }),
     );
 
     return result;
-  }).pipe(Effect.withSpan('evidence.request', { kind: 'client' }));
+  }).pipe(evidenceRequestSpan);
 
 type ComparisonOperation = 'declarations' | 'measurements';
 
@@ -68,21 +88,39 @@ type ComparisonRequestLoad<A extends ResolvedComparison, E> = (
   context: TraceContext,
 ) => Effect.Effect<A, E>;
 
-const logComparisonRequestFailure = (operation: ComparisonOperation, validated: boolean, started: number) =>
-  Effect.gen(function* () {
-    const span = yield* Effect.currentSpan;
-    yield* Effect.logWarning(validated ? 'comparison.request.completed' : 'comparison.request.rejected').pipe(
-      Effect.annotateLogs({
-        traceId: span.traceId,
-        spanId: span.spanId,
-        operation,
-        outcome: 'failure',
-        reason: validated ? 'upstream' : 'invalid-input',
-        statusClass: validated ? '5xx' : '4xx',
-        durationMs: telemetryDecimal(Date.now() - started),
-      }),
-    );
-  });
+const comparisonFailureBody = Match.type<boolean>().pipe(
+  Match.when(true, () => 'comparison.request.completed'),
+  Match.orElse(() => 'comparison.request.rejected'),
+);
+
+const comparisonFailureReason = Match.type<boolean>().pipe(
+  Match.when(true, () => 'upstream'),
+  Match.orElse(() => 'invalid-input'),
+);
+
+const comparisonFailureStatus = Match.type<boolean>().pipe(
+  Match.when(true, () => '5xx'),
+  Match.orElse(() => '4xx'),
+);
+
+const logComparisonRequestFailure = Effect.fnUntraced(function* (
+  operation: ComparisonOperation,
+  validated: boolean,
+  started: number,
+) {
+  const span = yield* Effect.currentSpan;
+  yield* Effect.logWarning(comparisonFailureBody(validated)).pipe(
+    Effect.annotateLogs({
+      traceId: span.traceId,
+      spanId: span.spanId,
+      operation,
+      outcome: 'failure',
+      reason: comparisonFailureReason(validated),
+      statusClass: comparisonFailureStatus(validated),
+      durationMs: telemetryDecimal(EffectNumber.subtract(Date.now(), started)),
+    }),
+  );
+});
 
 const comparisonRequestProgram = <A extends ResolvedComparison, E>(
   event: H3Event,
@@ -112,13 +150,32 @@ const comparisonRequestProgram = <A extends ResolvedComparison, E>(
         operation,
         outcome: 'success',
         statusClass: '2xx',
-        durationMs: telemetryDecimal(Date.now() - started),
+        durationMs: telemetryDecimal(EffectNumber.subtract(Date.now(), started)),
       }),
     );
 
     return result;
   }).pipe(Effect.tapError(() => logComparisonRequestFailure(operation, validated, started)));
 };
+
+const externalParent = Option.map((incoming: TraceContext) => Tracer.externalSpan({ ...incoming, sampled: true }));
+
+const requestSpanOptions = Option.match({
+  onNone: (): Tracer.SpanOptions => ({ root: true, kind: 'server' }),
+  onSome: (parent: Tracer.ExternalSpan): Tracer.SpanOptions => ({ parent, kind: 'server' }),
+});
+
+const requestTelemetryOptions = Match.type<ServerTelemetryConfig>().pipe(
+  Match.when(
+    (telemetry) => telemetry.enabled,
+    (telemetry) => ({
+      serviceName: 'can-i-update-nuxt',
+      endpoint: telemetry.endpoint,
+      headers: telemetry.headers,
+    }),
+  ),
+  Match.orElse(() => ({ serviceName: 'can-i-update-nuxt' })),
+);
 
 /** One public operation owns rejection/completion; input identity is attached only after registry resolution. */
 export const runComparisonRequest = <A extends ResolvedComparison, E>(
@@ -127,22 +184,13 @@ export const runComparisonRequest = <A extends ResolvedComparison, E>(
   load: ComparisonRequestLoad<A, E>,
 ): Promise<A> => {
   const incoming = parseTraceparent(getRequestHeader(event, 'traceparent'));
-  const parent = incoming === undefined ? undefined : Tracer.externalSpan({ ...incoming, sampled: true });
+  const parent = externalParent(Option.fromUndefinedOr(incoming));
 
   const program = comparisonRequestProgram(event, operation, load, Date.now()).pipe(
-    Effect.withSpan(
-      `comparison.${operation}`,
-      parent === undefined ? { root: true, kind: 'server' } : { parent, kind: 'server' },
-    ),
+    Effect.withSpan(`comparison.${operation}`, requestSpanOptions(parent)),
   );
 
   const telemetry = readServerTelemetryConfig(event);
 
-  return runWithTelemetry(
-    program,
-    telemetry.enabled
-      ? { serviceName: 'can-i-update-nuxt', endpoint: telemetry.endpoint, headers: telemetry.headers }
-      : { serviceName: 'can-i-update-nuxt' },
-    telemetryWaitUntil(event.context),
-  );
+  return runWithTelemetry(program, requestTelemetryOptions(telemetry), telemetryWaitUntil(event.context));
 };

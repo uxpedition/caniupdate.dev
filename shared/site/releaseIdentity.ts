@@ -1,4 +1,4 @@
-import { Function, Schema } from 'effect';
+import { Function, Result, Schema } from 'effect';
 
 const STABLE_VERSION_PATTERN = /^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?![\s\S])/;
 
@@ -24,9 +24,10 @@ export const decodeReleaseTagReceipt = Function.flow(
     errors: 'all',
     onExcessProperty: 'ignore',
   }),
-  (receipt): ReleaseTagReceipt => {
-    if (receipt.tag !== `v${receipt.version}`) throw new Error('Release receipt tag does not match its version');
-
-    return receipt;
-  },
+  Result.succeed,
+  Result.filterOrFail(
+    (receipt: ReleaseTagReceipt) => receipt.tag === `v${receipt.version}`,
+    () => new Error('Release receipt tag does not match its version'),
+  ),
+  Result.getOrThrow,
 );

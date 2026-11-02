@@ -1,4 +1,4 @@
-import { Schema } from 'effect';
+import { Array, Function, Number, Schema, String } from 'effect';
 
 import type { ComparisonVersion, PackageComparison } from '../comparison.defs';
 import type { PackageReleaseNotes } from '../evidence/github.defs';
@@ -35,9 +35,20 @@ const BRIEFING_EVIDENCE_MAX_SOURCES = 64;
 
 const textEncoder = new TextEncoder();
 
+const isNonBlankIdentity = Function.flow(String.trim, String.isNonEmpty);
+
+const isBoundedSourceCount = Number.isLessThanOrEqualTo(BRIEFING_EVIDENCE_MAX_SOURCES);
+
+const isBoundedEvidenceBytes = Number.isLessThanOrEqualTo(BRIEFING_EVIDENCE_MAX_BYTES);
+
+// Effect's array quantifier retains native every's indexes, short-circuiting and skipped sparse slots.
+const hasPacketSourcePositions = Array.every<BriefingSource>(
+  (source, position) => source.number === Number.increment(position),
+);
+
 const EvidenceIdentitySchema = Schema.String.check(
   Schema.isMinLength(1),
-  Schema.makeFilter((value) => value.trim() !== '', { expected: 'a nonblank evidence identity' }),
+  Schema.makeFilter(isNonBlankIdentity, { expected: 'a nonblank evidence identity' }),
 );
 
 /** Internal packet returned by the evidence Durable Object and sent to the briefing model. */
@@ -50,9 +61,10 @@ export const BriefingEvidenceSchema = Schema.Struct({
 }).check(
   Schema.makeFilter(
     (evidence) =>
-      evidence.sources.length <= BRIEFING_EVIDENCE_MAX_SOURCES &&
-      evidence.sources.every((source, position) => source.number === position + 1) &&
-      textEncoder.encode(JSON.stringify(evidence)).byteLength <= BRIEFING_EVIDENCE_MAX_BYTES,
+      isBoundedSourceCount(evidence.sources.length) &&
+      hasPacketSourcePositions(evidence.sources) &&
+      // Native JSON serialization and TextEncoder define the packet's wire bytes, including UTF-16 replacement.
+      isBoundedEvidenceBytes(textEncoder.encode(JSON.stringify(evidence)).byteLength),
     { expected: 'bounded briefing evidence numbered by packet position' },
   ),
 );

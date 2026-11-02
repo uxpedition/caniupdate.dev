@@ -1,13 +1,16 @@
 import { queryOptions } from '@tanstack/vue-query';
 import type { QueryClient, QueryFunctionContext } from '@tanstack/vue-query';
+import { Effect, flow, Match, pipe, Predicate, Schema, Tuple } from 'effect';
 import type { $Fetch, H3Event$Fetch, NitroFetchOptions } from 'nitropack/types';
-import { computed, toValue, type MaybeRefOrGetter } from 'vue';
+import type { MaybeRefOrGetter } from 'vue';
 
+import { PackageMeasurementsResponseSchema } from '#shared/comparison/comparison.defs';
 import type { PackageMeasurementsResponse } from '#shared/comparison/comparison.defs';
 import { formatTraceparent } from '#shared/telemetry/traceContext.defs';
 
 import { runComparisonTier } from './comparisonPageTelemetry';
 import type { ComparisonTierTelemetry } from './comparisonPageTelemetry';
+import { comparisonQueryGcTime, comparisonQueryIdentity, type ComparisonQueryInputs } from './comparisonQueryPolicy';
 import { PACKAGE_COMPARISON_STALE_TIME } from './packageComparisonQueryOptions';
 
 export const PACKAGE_MEASUREMENTS_QUERY_KEY_PREFIX = ['npm', 'packages', 'measurements'] as const;
@@ -17,6 +20,34 @@ type NuxtRequestFetch = H3Event$Fetch | $Fetch;
 type PackageMeasurementsQueryKey = readonly [...typeof PACKAGE_MEASUREMENTS_QUERY_KEY_PREFIX, string, string, string];
 
 type PackageMeasurementsQueryContext = QueryFunctionContext<PackageMeasurementsQueryKey>;
+
+const measurementsQueryKey = (inputs: ComparisonQueryInputs): PackageMeasurementsQueryKey =>
+  Tuple.make(...PACKAGE_MEASUREMENTS_QUERY_KEY_PREFIX, inputs.packageName.value, inputs.from.value, inputs.to.value);
+
+const decodeMeasurements = flow(
+  Schema.decodeUnknownEffect(PackageMeasurementsResponseSchema, { onExcessProperty: 'error' }),
+  Effect.mapError(() => new Error('Invalid package measurements response')),
+);
+
+const decodeFetchedMeasurements = Effect.flatMap(decodeMeasurements);
+
+const isPartialMeasurement = pipe(
+  (result: PackageMeasurementsResponse) => result.comparison.advisories.status !== 'available',
+  Predicate.or((result: PackageMeasurementsResponse) => result.from.tarball.status !== 'available'),
+  Predicate.or((result: PackageMeasurementsResponse) => result.to.tarball.status !== 'available'),
+  Predicate.or((result: PackageMeasurementsResponse) => result.from.bundleSize.status !== 'available'),
+  Predicate.or((result: PackageMeasurementsResponse) => result.to.bundleSize.status !== 'available'),
+);
+
+const measurementsOutcome = Match.type<PackageMeasurementsResponse>().pipe(
+  Match.when(isPartialMeasurement, () => 'partial' as const),
+  Match.orElse(() => 'success' as const),
+);
+
+const isSuccessfulQuery = Match.type<{ status: string } | undefined>().pipe(
+  Match.when({ status: 'success' }, () => true),
+  Match.orElse(() => false),
+);
 
 const loadMeasurements = (
   { queryKey, signal, client }: PackageMeasurementsQueryContext,
@@ -29,25 +60,23 @@ const loadMeasurements = (
     'measurements',
     diagnostics,
     signal,
-    client.getQueryData(queryKey) !== undefined,
+    Predicate.isNotUndefined(client.getQueryData(queryKey)),
     (context) => {
       const options: NitroFetchOptions<string> = { query: { from, to }, retry: false, signal };
 
       if (context !== undefined) options.headers = { traceparent: formatTraceparent(context) };
 
-      return requestFetch<PackageMeasurementsResponse>(
-        `/api/package/${encodeURIComponent(packageName)}/compare/measurements`,
-        options,
+      // Vue Query requires a Promise and owns cancellation; keep its exact signal and native fetch failures.
+      // Native URI encoding keeps the package in one segment and retains malformed-surrogate URIError.
+      return Effect.runPromise(
+        Effect.tryPromise({
+          try: () =>
+            requestFetch<unknown>(`/api/package/${encodeURIComponent(packageName)}/compare/measurements`, options),
+          catch: (cause) => cause,
+        }).pipe(decodeFetchedMeasurements),
       );
     },
-    (result) =>
-      result.comparison.advisories.status !== 'available' ||
-      result.from.tarball.status !== 'available' ||
-      result.to.tarball.status !== 'available' ||
-      result.from.bundleSize.status !== 'available' ||
-      result.to.bundleSize.status !== 'available'
-        ? 'partial'
-        : 'success',
+    measurementsOutcome,
   );
 };
 
@@ -58,27 +87,20 @@ export const packageMeasurementsQueryOptions = (
   toVersion: MaybeRefOrGetter<string>,
   diagnostics?: ComparisonTierTelemetry,
 ) => {
-  const normalizedPackageName = computed(() => toValue(packageName).trim());
-  const normalizedFromVersion = computed(() => toValue(fromVersion).trim());
-  const normalizedToVersion = computed(() => toValue(toVersion).trim());
+  const identity = comparisonQueryIdentity(
+    measurementsQueryKey,
+    packageName,
+    fromVersion,
+    toVersion,
+    import.meta.client === true,
+  );
 
   const options = queryOptions({
-    queryKey: computed<PackageMeasurementsQueryKey>(() => [
-      ...PACKAGE_MEASUREMENTS_QUERY_KEY_PREFIX,
-      normalizedPackageName.value,
-      normalizedFromVersion.value,
-      normalizedToVersion.value,
-    ]),
+    queryKey: identity.queryKey,
     queryFn: (context: PackageMeasurementsQueryContext) => loadMeasurements(context, requestFetch, diagnostics),
     // Automatic collection is client-only. SSR explicitly prefetches eligible reviewed comparisons
     // and stored briefing hits rather than collecting expensive evidence for every route.
-    enabled: computed(
-      () =>
-        import.meta.client === true &&
-        normalizedPackageName.value.length > 0 &&
-        normalizedFromVersion.value.length > 0 &&
-        normalizedToVersion.value.length > 0,
-    ),
+    enabled: identity.enabled,
     staleTime: PACKAGE_COMPARISON_STALE_TIME,
     retry: false,
     retryOnMount: false,
@@ -86,10 +108,10 @@ export const packageMeasurementsQueryOptions = (
     refetchOnWindowFocus: false,
   });
 
-  // Client-only: SSR leaves gcTime unset so the Query client default applies on the server.
-  if (import.meta.client) {
-    options.gcTime = 5 * 60_000;
-  }
+  const gcTime = comparisonQueryGcTime(import.meta.client);
+
+  // Assign only a present gcTime: SSR must retain the Query client's default.
+  if (Predicate.isNotUndefined(gcTime)) options.gcTime = gcTime;
 
   return options;
 };
@@ -103,9 +125,10 @@ export const prefetchPackageMeasurements = async (
   toVersion: string,
 ): Promise<boolean> => {
   const options = packageMeasurementsQueryOptions(requestFetch, packageName, fromVersion, toVersion);
+  // Preserve the native call/catch/await phase: a synchronous query throw is not a removable rejection.
   await queryClient.query(options).catch(() => undefined);
 
-  if (queryClient.getQueryState(options.queryKey)?.status === 'success') return true;
+  if (isSuccessfulQuery(queryClient.getQueryState(options.queryKey))) return true;
 
   queryClient.removeQueries({ queryKey: options.queryKey });
 

@@ -1,4 +1,5 @@
 import { useQueryClient } from '@tanstack/vue-query';
+import { Option } from 'effect';
 import { toValue, watch, type ComputedRef } from 'vue';
 
 import { navigateTo, useNuxtApp, useRequestURL, useRoute } from '#imports';
@@ -13,33 +14,39 @@ export const useComparisonIdentity = (
   options: PackageComparisonQueryOptions,
 ) => {
   const queryClient = useQueryClient();
+
   const nuxtApp = useNuxtApp();
+
   const route = useRoute();
+
   const { packageName, fromVersion, toVersion } = useComparisonRoute();
+
   // Nuxt decodes some path characters. Compare the actual request/address-bar bytes to avoid scoped redirect loops.
   const requestPath = import.meta.server ? useRequestURL().pathname : undefined;
 
-  const converge = async () => {
-    const data = queryClient.getQueryData<PackageDeclarationsResponse>(toValue(options.queryKey));
-
-    if (data === undefined) return;
-
-    const redirect = comparisonRedirect(
+  const redirectForActiveData = Option.flatMapNullishOr((data: PackageDeclarationsResponse) =>
+    comparisonRedirect(
       requestPath ?? window.location.pathname,
       packageName.value,
       fromVersion.value,
       toVersion.value,
       data.from.version,
       data.to.version,
+    ),
+  );
+
+  const converge = async () => {
+    const redirect = redirectForActiveData(
+      Option.fromUndefinedOr(queryClient.getQueryData<PackageDeclarationsResponse>(toValue(options.queryKey))),
     );
 
-    if (redirect === undefined) return;
+    if (Option.isNone(redirect)) return;
 
-    // Decoded params can be identical for formatting aliases; force Router to replace their spelling too.
+    // Native context + await preserve Nuxt's receiver, synchronous navigation start and original rejection.
     await nuxtApp.runWithContext(() =>
       navigateTo(
-        { path: redirect.path, query: route.query, hash: route.hash, force: true },
-        { redirectCode: redirect.redirectCode, replace: true },
+        { path: redirect.value.path, query: route.query, hash: route.hash, force: true },
+        { redirectCode: redirect.value.redirectCode, replace: true },
       ),
     );
   };

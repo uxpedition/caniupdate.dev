@@ -23,6 +23,7 @@ An **ADR** (Architecture Decision Record) explains a decision whose complexity, 
 
 Read an ADR for the reasons, constraints, and evidence behind a choice:
 
+- [Effect application model](engineering/adrs/effect-application-model.md).
 - [Cache lifetimes](engineering/adrs/evidence-cache-lifetimes.md).
 - [Briefing identity](engineering/adrs/briefing-evidence-identity.md).
 - [Durable generation ownership](engineering/adrs/durable-briefing-ownership.md).

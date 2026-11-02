@@ -1,3 +1,4 @@
+import { Array, Boolean, HashMap, Option, Predicate, Record, String } from 'effect';
 import { computed, watch, type ComputedRef, type Ref } from 'vue';
 
 import { useRouter, useState } from '#imports';
@@ -20,6 +21,8 @@ const TAG_OPTION_PREFIX = 'tag:';
 
 const VERSION_OPTION_PREFIX = 'version:';
 
+const startsWithVersionPrefix = String.startsWith(VERSION_OPTION_PREFIX);
+
 const versionSearch: SelectSearch = {
   filter: filterVersionOptions,
   placeholder: 'Search versions',
@@ -27,36 +30,55 @@ const versionSearch: SelectSearch = {
 };
 
 interface VersionCatalog {
-  versionByOptionValue: ReadonlyMap<string, string>;
+  versionByOptionValue: HashMap.HashMap<string, string>;
   options: readonly SelectOption[];
 }
 
-const emptyVersionCatalog: VersionCatalog = { versionByOptionValue: new Map<string, string>(), options: [] };
+const emptyVersionCatalog: VersionCatalog = { versionByOptionValue: HashMap.empty<string, string>(), options: [] };
+
+const isVersionOption = (option: SelectOption): boolean => startsWithVersionPrefix(option.value);
 
 const createVersionCatalog = (metadata: ParsedPackageMetadata): VersionCatalog => {
-  const versionByOptionValue = new Map<string, string>();
+  const versionByOptionValue = HashMap.beginMutation(HashMap.empty<string, string>());
 
-  const distTagOptions = Object.entries(metadata.distTags).map(([tag, version]) => {
-    versionByOptionValue.set(`${TAG_OPTION_PREFIX}${tag}`, version);
+  const options = Record.collect(metadata.distTags, (tag, version): SelectOption => {
+    const value = `${TAG_OPTION_PREFIX}${tag}`;
 
-    return { value: `${TAG_OPTION_PREFIX}${tag}`, label: tag, description: version };
+    HashMap.set(versionByOptionValue, value, version);
+
+    return { value, label: tag, description: version };
   });
 
-  const packageVersionOptions = metadata.versions.map((version, index) => {
+  const hasDistTags = options.length > 0;
+
+  Array.reduce(metadata.versions, options, (result, version, index) => {
     const value = `${VERSION_OPTION_PREFIX}${version}`;
-    versionByOptionValue.set(value, version);
 
-    const option = { value, label: version };
+    HashMap.set(versionByOptionValue, value, version);
 
-    return index === 0 && distTagOptions.length > 0 ? { ...option, separatorBefore: true } : option;
+    const option: SelectOption = { value, label: version };
+
+    if (index === 0 && hasDistTags) option.separatorBefore = true;
+
+    result.push(option);
+
+    return result;
   });
 
-  return { versionByOptionValue, options: [...distTagOptions, ...packageVersionOptions] };
+  return { versionByOptionValue: HashMap.endMutation(versionByOptionValue), options };
 };
+
+const mapVersionCatalog = Option.map(createVersionCatalog);
+
+const catalogOrEmpty = Option.getOrElse(() => emptyVersionCatalog);
+
+const mapLatestSelection = Option.map(() => `${TAG_OPTION_PREFIX}latest`);
+
+const mapVersionSelection = Option.map((version: string) => `${VERSION_OPTION_PREFIX}${version}`);
 
 const createToVersionOptions = (
   versionOptions: readonly SelectOption[],
-  versionByOptionValue: ReadonlyMap<string, string>,
+  versionByOptionValue: HashMap.HashMap<string, string>,
   fromVersion: string | null,
 ): readonly SelectOption[] => {
   if (fromVersion === null) {
@@ -65,21 +87,25 @@ const createToVersionOptions = (
 
   const isAtLeastFromVersion = createSemverAtLeastPredicate(fromVersion);
 
-  const filteredOptions = versionOptions.filter((option) => {
-    const version = versionByOptionValue.get(option.value);
+  const isAllowedVersion = Option.exists<string>(isAtLeastFromVersion);
 
-    return version !== undefined && isAtLeastFromVersion(version);
-  });
-
-  const firstVersionIndex = filteredOptions.findIndex((option) => option.value.startsWith(VERSION_OPTION_PREFIX));
-
-  if (firstVersionIndex <= 0) {
-    return filteredOptions;
-  }
-
-  return filteredOptions.map((option, index) =>
-    index === firstVersionIndex ? { ...option, separatorBefore: true } : option,
+  const filteredOptions = Array.filter(versionOptions, (option) =>
+    isAllowedVersion(HashMap.get(versionByOptionValue, option.value)),
   );
+
+  return Option.match(Array.findFirstIndex(filteredOptions, isVersionOption), {
+    onNone: () => filteredOptions,
+    onSome: (index) => {
+      const option = filteredOptions[index];
+
+      // Only the filtered array is owned here; copy a shared option only when its separator changes.
+      if (index > 0 && option !== undefined && !option.separatorBefore) {
+        filteredOptions[index] = { ...option, separatorBefore: true };
+      }
+
+      return filteredOptions;
+    },
+  });
 };
 
 const useComparisonDraft = () => {
@@ -89,13 +115,19 @@ const useComparisonDraft = () => {
   const relocationSequence = useState('comparison-form:relocation-sequence', () => 0);
   const router = useRouter();
 
+  const targetsAnotherPath = (path: string) =>
+    Predicate.isNotNull(relocation.value) && relocation.value.targetPath !== path;
+
+  const clearRelocationForPath = Boolean.match({
+    onTrue: () => {
+      relocation.value = null;
+    },
+    onFalse: () => undefined,
+  });
+
   watch(
     () => router.currentRoute.value.path,
-    (path) => {
-      if (relocation.value !== null && relocation.value.targetPath !== path) {
-        relocation.value = null;
-      }
-    },
+    (path) => clearRelocationForPath(targetsAnotherPath(path)),
     { immediate: true },
   );
   watch(
@@ -118,17 +150,23 @@ const usePackageSearchOptions = (draft: Ref<ComparisonFormDraft>) => {
     refetch: retrySearch,
   } = usePackageSearchQuery(() => draft.value.searchTerm);
 
-  const packageOptions = computed<readonly ComboboxOption[]>(
-    () =>
-      searchResult.value?.data.map(({ name, version, description }) => {
-        const option = { value: name, label: name, meta: version };
+  const packageOptions = computed<readonly ComboboxOption[]>(() =>
+    Array.map(searchResult.value?.data ?? [], ({ name, version, description }) => {
+      if (description === undefined) {
+        return { value: name, label: name, meta: version };
+      }
 
-        return description === undefined ? option : { ...option, description };
-      }) ?? [],
+      return { value: name, label: name, meta: version, description };
+    }),
   );
 
   return { searchResult, error, isError, isFetching, packageOptions, retrySearch };
 };
+
+const metadataErrorPlaceholder = Boolean.match({
+  onTrue: () => 'Unavailable',
+  onFalse: () => '—',
+});
 
 const usePackageVersionMetadata = (draft: Ref<ComparisonFormDraft>) => {
   const {
@@ -140,20 +178,23 @@ const usePackageVersionMetadata = (draft: Ref<ComparisonFormDraft>) => {
   } = usePackageMetadataQuery(() => draft.value.selectedPackage);
 
   const versionCatalog = computed(() =>
-    packageMetadata.value === undefined ? emptyVersionCatalog : createVersionCatalog(packageMetadata.value),
+    Option.fromUndefinedOr(packageMetadata.value).pipe(mapVersionCatalog, catalogOrEmpty),
   );
 
   const versionSelectDisabled = computed(
-    () => isMetadataFetching.value || packageMetadata.value === undefined || versionCatalog.value.options.length === 0,
+    Predicate.some<boolean | undefined>([
+      () => isMetadataFetching.value,
+      () => Predicate.isUndefined(packageMetadata.value),
+      () => Array.isReadonlyArrayEmpty(versionCatalog.value.options),
+    ]),
   );
 
-  const versionPlaceholder = computed(() => {
-    if (isMetadataFetching.value) {
-      return 'Loading…';
-    }
-
-    return isMetadataError.value ? 'Unavailable' : '—';
-  });
+  const versionPlaceholder = computed(() =>
+    Boolean.match(isMetadataFetching.value, {
+      onTrue: () => 'Loading…',
+      onFalse: () => metadataErrorPlaceholder(isMetadataError.value),
+    }),
+  );
 
   return {
     packageMetadata,
@@ -168,18 +209,18 @@ const usePackageVersionMetadata = (draft: Ref<ComparisonFormDraft>) => {
 };
 
 const useVersionSelection = (draft: Ref<ComparisonFormDraft>, versionCatalog: ComputedRef<VersionCatalog>) => {
+  const resolveSelection = Option.flatMap((selection: string) =>
+    HashMap.get(versionCatalog.value.versionByOptionValue, selection),
+  );
+
   const versionOptions = computed(() => versionCatalog.value.options);
 
   const selectedFromVersion = computed(() =>
-    draft.value.fromVersionSelection === null
-      ? null
-      : (versionCatalog.value.versionByOptionValue.get(draft.value.fromVersionSelection) ?? null),
+    Option.fromNullOr(draft.value.fromVersionSelection).pipe(resolveSelection, Option.getOrNull),
   );
 
   const selectedToVersion = computed(() =>
-    draft.value.toVersionSelection === null
-      ? null
-      : (versionCatalog.value.versionByOptionValue.get(draft.value.toVersionSelection) ?? null),
+    Option.fromNullOr(draft.value.toVersionSelection).pipe(resolveSelection, Option.getOrNull),
   );
 
   const toVersionOptions = computed(() =>
@@ -187,15 +228,21 @@ const useVersionSelection = (draft: Ref<ComparisonFormDraft>, versionCatalog: Co
   );
 
   const canCompare = computed(
-    () =>
-      draft.value.selectedPackage !== null && selectedFromVersion.value !== null && selectedToVersion.value !== null,
+    Predicate.every<boolean | undefined>([
+      () => Predicate.isNotNull(draft.value.selectedPackage),
+      () => Predicate.isNotNull(selectedFromVersion.value),
+      () => Predicate.isNotNull(selectedToVersion.value),
+    ]),
+  );
+
+  const isInvalidTarget = Predicate.and(
+    (current: Ref<ComparisonFormDraft>) => Predicate.isNotNull(current.value.toVersionSelection),
+    (current) => !Array.some(toVersionOptions.value, (option) => option.value === current.value.toVersionSelection),
   );
 
   watch(selectedFromVersion, () => {
-    if (
-      draft.value.toVersionSelection !== null &&
-      !toVersionOptions.value.some((option) => option.value === draft.value.toVersionSelection)
-    ) {
+    if (isInvalidTarget(draft)) {
+      // Vue owns the reactive draft; its synchronous watcher applies only the invalid-target decision.
       draft.value.toVersionSelection = null;
     }
   });
@@ -204,21 +251,23 @@ const useVersionSelection = (draft: Ref<ComparisonFormDraft>, versionCatalog: Co
 };
 
 const setDefaultTargetVersion = (draft: Ref<ComparisonFormDraft>, metadata: ParsedPackageMetadata | undefined) => {
-  if (metadata === undefined || draft.value.selectedPackage === null || metadata.name !== draft.value.selectedPackage) {
-    return;
-  }
+  const target = Option.fromUndefinedOr(metadata).pipe(
+    Option.filter((value) => value.name === draft.value.selectedPackage),
+    Option.flatMap((value) =>
+      Option.fromUndefinedOr(value.distTags.latest).pipe(
+        mapLatestSelection,
+        Option.orElse(() => Array.head(value.versions).pipe(mapVersionSelection)),
+      ),
+    ),
+  );
 
-  if (metadata.distTags.latest !== undefined) {
-    draft.value.toVersionSelection = `${TAG_OPTION_PREFIX}latest`;
-
-    return;
-  }
-
-  const newestVersion = metadata.versions[0];
-
-  if (newestVersion !== undefined) {
-    draft.value.toVersionSelection = `${VERSION_OPTION_PREFIX}${newestVersion}`;
-  }
+  // Vue owns the reactive draft; this synchronous watcher adapter applies the computed decision.
+  Option.match(target, {
+    onNone: () => undefined,
+    onSome: (selection) => {
+      draft.value.toVersionSelection = selection;
+    },
+  });
 };
 
 const useDefaultTargetVersion = (

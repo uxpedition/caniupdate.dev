@@ -41,6 +41,7 @@ import { readStoredBriefing } from '../../../server/comparison/briefing/store';
 import { installBriefingSchema } from '../../../test/helpers/briefingDatabase.harness';
 import type { BriefingJobMessage } from '../jobState';
 import { CLOCK_MODULE, CLOCK_SCRIPT } from './clock.harness';
+import { JOB_RECORD_MODULE, JOB_RECORD_SCRIPT } from './jobRecord.harness';
 import { FIXTURE_API_KEY, MODEL, SOURCE_ID, providerFixture } from './provider.stub';
 import { TERMINAL_PUT_FAULT_MODULE, TERMINAL_PUT_FAULT_SCRIPT } from './terminalPutFault.harness';
 import { loadWorkerBundle, type WorkerBundle } from './workerBundle';
@@ -216,6 +217,33 @@ export default {
       }
     }
 
+    if (url.pathname === '/record') {
+      const job = jobStub(env, url.searchParams.get('hash') ?? '');
+      if (request.method === 'POST') {
+        await job.seedRecord(await readBody(request));
+        return json({ stored: true });
+      }
+      const record = await job.storedRecord();
+      try {
+        return json(record);
+      } finally {
+        disposeRpcResult(record);
+      }
+    }
+
+    if (url.pathname === '/run-job') {
+      try {
+        const result = await jobStub(env, url.searchParams.get('hash') ?? '').run(await readBody(request));
+        try {
+          return json(result.event);
+        } finally {
+          disposeRpcResult(result);
+        }
+      } catch (error) {
+        return json({ error: error instanceof Error ? error.message : 'run failed' }, 503);
+      }
+    }
+
     if (url.pathname === '/fire-alarm' && request.method === 'POST') {
       return json(await jobStub(env, url.searchParams.get('hash') ?? '').fireNextAlarm());
     }
@@ -301,6 +329,9 @@ export type RuntimeFixture = {
   rawSubmit<T>(packet: T): Promise<RawSubmission>;
   submitToJob<T>(hash: string, packet: T): Promise<SubmitResult>;
   jobEvent(hash: string): Promise<BriefingJobEvent | undefined>;
+  seedJobRecord<T>(hash: string, record: T): Promise<void>;
+  storedJobRecord(hash: string): Promise<Schema.Json>;
+  runJob(hash: string, generationId: number): Promise<{ status: number; body: Schema.Json }>;
   publicPost<T>(url: string, body: T): Promise<{ status: number; text: string }>;
   /**
    * Miniflare's real object eviction: workerd deactivates the object and, because hibernation is requested, keeps its
@@ -326,6 +357,8 @@ export type RuntimeOptions = {
   readonly controlledTime?: boolean;
   /** Refuse one terminal put in a test-only job subclass; used without clock control. */
   readonly terminalPutFailure?: boolean;
+  /** Add native persisted-record controls only for record-boundary regression cases. */
+  readonly jobRecordControl?: boolean;
   /** Off when a case deliberately removed the table and the restart must observe that state. */
   readonly installSchema?: boolean;
   /** Which shipped configuration's vars to run with. Defaults to the local default environment. */
@@ -357,6 +390,13 @@ const configureFixtureTelemetry = (
 };
 
 function fixtureManifest(modules: WorkerBundle, options: RuntimeOptions): MiniflareWorkerConfig['manifest'] {
+  if (options.jobRecordControl) {
+    return {
+      mainModule: JOB_RECORD_MODULE,
+      modules: { ...modules, [JOB_RECORD_MODULE]: { type: 'esm', contents: JOB_RECORD_SCRIPT } },
+    };
+  }
+
   if (options.terminalPutFailure) {
     return {
       mainModule: TERMINAL_PUT_FAULT_MODULE,
@@ -545,6 +585,17 @@ export async function startRuntime(options: RuntimeOptions): Promise<RuntimeFixt
 
         return readSubmitResult(status, body);
       },
+      async seedJobRecord<T>(hash: string, record: T): Promise<void> {
+        const { status } = await callHarness(`/record?hash=${hash}`, record);
+
+        if (status !== 200) throw new Error('Record fixture write failed');
+      },
+      async storedJobRecord(hash: string): Promise<Schema.Json> {
+        const response = await harness.fetch(`https://harness.test/record?hash=${hash}`);
+
+        return decodeJson(await response.json());
+      },
+      runJob: (hash: string, generationId: number) => callHarness(`/run-job?hash=${hash}`, { hash, generationId }),
       async jobEvent(hash: string): Promise<BriefingJobEvent | undefined> {
         const response = await harness.fetch(`https://harness.test/job?hash=${hash}`);
 

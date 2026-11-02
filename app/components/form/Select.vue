@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { Check, ChevronDown } from '@lucide/vue';
 import { cva, type VariantProps } from 'class-variance-authority';
-import { Schema } from 'effect';
+import { Array as Arr, Boolean as Bool, MutableHashMap, Option, Predicate } from 'effect';
 import {
   type AcceptableValue,
   ListboxRoot,
@@ -20,6 +20,18 @@ import { computed, nextTick, ref, watch } from 'vue';
 import { cn } from '~/utils/cn';
 
 import type { SelectOption, SelectSearch } from './select.defs';
+import {
+  disabledOrDefault,
+  emptyMessageOrDefault,
+  indexOptions,
+  isEmptySearchTerm,
+  isPositive,
+  nullableSelection,
+  optionValues,
+  scalarSelection,
+  searchPlaceholderOrDefault,
+  separatorBefore,
+} from './selectionPolicy';
 
 defineOptions({ inheritAttrs: false });
 
@@ -70,8 +82,8 @@ const emit = defineEmits<{
 }>();
 
 const selectedValue = computed<string | null>({
-  get: () => props.modelValue ?? null,
-  set: (value) => emit('update:modelValue', value ?? null),
+  get: () => nullableSelection(props.modelValue),
+  set: (value) => emit('update:modelValue', nullableSelection(value)),
 });
 
 const open = ref(false);
@@ -82,43 +94,52 @@ const searchInputRef = ref<HTMLInputElement | null>(null);
 
 const listboxRef = ref<HTMLElement | null>(null);
 
-watch(
-  () => props.disabled,
-  (disabled) => {
-    if (disabled) open.value = false;
+const close = () => {
+  open.value = false;
+};
+
+const closeWhenDisabled = Bool.match({ onTrue: close, onFalse: () => undefined });
+
+watch(() => props.disabled, closeWhenDisabled);
+
+// Vue's callback-form nextTick preserves the native focus turn and rejection behavior.
+// A Promise/Effect scheduler would change this watcher and must not own reactive state.
+const synchronizeOpen = Bool.match({
+  onFalse: () => {
+    searchTerm.value = '';
   },
+  onTrue: () => {
+    void nextTick(() => searchInputRef.value?.focus());
+  },
+});
+
+watch(open, synchronizeOpen);
+
+const optionsByValue = computed(() => indexOptions(props.options));
+
+const optionByValue = (value: string) => Option.getOrUndefined(MutableHashMap.get(optionsByValue.value, value));
+
+const searchPlaceholder = computed(() =>
+  Option.fromNullishOr(props.search?.placeholder).pipe(searchPlaceholderOrDefault),
 );
 
-watch(open, (isOpen) => {
-  if (!isOpen) {
-    searchTerm.value = '';
-
-    return;
-  }
-
-  void nextTick(() => searchInputRef.value?.focus());
+const filterOptions = Option.match({
+  onNone: () => props.options,
+  // Keep the receiver and input reads inside this branch.
+  onSome: (search: SelectSearch) => search.filter(props.options, searchTerm.value),
 });
 
-const optionsByValue = computed(() => new Map(props.options.map((option) => [option.value, option])));
+const visibleOptions = computed(() => filterOptions(Option.fromUndefinedOr(props.search)));
 
-const searchPlaceholder = computed(() => props.search?.placeholder ?? 'Search options');
+const visibleOptionValues = computed(() => optionValues(visibleOptions.value));
 
-const visibleOptions = computed(() => {
-  const search = props.search;
-
-  if (search === undefined) {
-    return props.options;
-  }
-
-  return search.filter(props.options, searchTerm.value);
-});
-
-const visibleOptionValues = computed(() => visibleOptions.value.map((option) => option.value));
-
-const hasSeparator = (index: number) =>
-  searchTerm.value.trim().length === 0 && index > 0 && (visibleOptions.value[index]?.separatorBefore ?? false);
+const hasSeparator = Predicate.and(
+  () => isEmptySearchTerm(searchTerm.value),
+  Predicate.and(isPositive, (index) => separatorBefore(visibleOptions.value[index])),
+);
 
 const focusListbox = () => {
+  // Native DOM query/focus ABI: prefer Reka's highlighted row, then its listbox.
   const scope = listboxRef.value;
 
   const target =
@@ -127,14 +148,26 @@ const focusListbox = () => {
   target?.focus();
 };
 
-const isScalarString = Schema.is(Schema.String);
-
 const selectValue = (value: AcceptableValue) => {
-  selectedValue.value = isScalarString(value) ? value : null;
-  open.value = false;
+  selectedValue.value = scalarSelection(value);
+  close();
 };
 
-const selectedOption = computed(() => props.options.find((option) => option.value === selectedValue.value));
+const isSelectedOption = (option: SelectOption) => option.value === selectedValue.value;
+
+const selectedOption = computed(() => Option.getOrUndefined(Arr.findFirst(props.options, isSelectedOption)));
+
+const hasVisibleOptions = computed(() => Arr.isReadonlyArrayNonEmpty(visibleOptions.value));
+
+const emptyMessage = computed(() => Option.fromNullishOr(props.search?.emptyMessage).pipe(emptyMessageOrDefault));
+
+const labelOrPlaceholder = Option.getOrElse(() => props.placeholder);
+
+const selectedLabel = computed(() => Option.fromNullishOr(selectedOption.value?.label).pipe(labelOrPlaceholder));
+
+const optionText = (value: string) => Option.getOrElse(Option.fromNullishOr(optionByValue(value)?.label), () => value);
+
+const optionDisabled = (value: string) => Option.fromNullishOr(optionByValue(value)?.disabled).pipe(disabledOrDefault);
 </script>
 
 <template>
@@ -154,7 +187,7 @@ const selectedOption = computed(() => props.options.find((option) => option.valu
           @keydown.down.prevent="open = true"
           @keydown.up.prevent="open = true"
         >
-          <span class="min-w-0 truncate">{{ selectedOption?.label ?? props.placeholder }}</span>
+          <span class="min-w-0 truncate">{{ selectedLabel }}</span>
           <ChevronDown aria-hidden="true" class="size-4 shrink-0 text-muted-foreground" />
         </button>
       </PopoverTrigger>
@@ -193,18 +226,18 @@ const selectedOption = computed(() => props.options.find((option) => option.valu
             >
               <ListboxContent
                 :aria-label="$attrs['aria-label']"
-                :class="cn('overflow-y-auto overflow-x-hidden', visibleOptions.length > 0 && 'h-80')"
+                :class="cn('overflow-y-auto overflow-x-hidden', hasVisibleOptions && 'h-80')"
               >
                 <ListboxVirtualizer
                   v-slot="{ option, virtualItem }"
                   :options="visibleOptionValues"
                   :estimate-size="ROW_HEIGHT"
                   :overscan="8"
-                  :text-content="(value) => optionsByValue.get(value)?.label ?? value"
+                  :text-content="optionText"
                 >
                   <ListboxItem
                     :value="option"
-                    :disabled="optionsByValue.get(option)?.disabled ?? false"
+                    :disabled="optionDisabled(option)"
                     :style="{ height: ROW_HEIGHT + 'px' }"
                     :class="
                       cn(
@@ -222,18 +255,16 @@ const selectedOption = computed(() => props.options.find((option) => option.valu
                       <Check aria-hidden="true" class="size-4" />
                     </ListboxItemIndicator>
                     <span class="flex min-w-0 flex-1 items-baseline gap-2">
-                      <span class="truncate">{{ optionsByValue.get(option)?.label }}</span>
-                      <span
-                        v-if="optionsByValue.get(option)?.description"
-                        class="truncate text-xs text-muted-foreground"
-                        >{{ optionsByValue.get(option)?.description }}</span
-                      >
+                      <span class="truncate">{{ optionByValue(option)?.label }}</span>
+                      <span v-if="optionByValue(option)?.description" class="truncate text-xs text-muted-foreground">{{
+                        optionByValue(option)?.description
+                      }}</span>
                     </span>
                   </ListboxItem>
                 </ListboxVirtualizer>
               </ListboxContent>
-              <p v-if="visibleOptions.length === 0" class="px-2 py-6 text-center text-sm text-muted-foreground">
-                {{ props.search?.emptyMessage ?? 'No matching options' }}
+              <p v-if="!hasVisibleOptions" class="px-2 py-6 text-center text-sm text-muted-foreground">
+                {{ emptyMessage }}
               </p>
             </ListboxRoot>
           </div>

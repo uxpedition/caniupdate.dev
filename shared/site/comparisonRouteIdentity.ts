@@ -1,3 +1,5 @@
+import { Array, Match, Option, String } from 'effect';
+
 const TRACKING_PARAMETERS = [
   'utm_source',
   'utm_medium',
@@ -11,20 +13,33 @@ const TRACKING_PARAMETERS = [
   'msclkid',
 ] as const;
 
+const withoutFragment = String.replace(/#[\s\S]*$/, '');
+
+const literalScope = String.replace(/^%40/, '@');
+
+const searchSuffix = Match.type<string>().pipe(
+  Match.when('', () => ''),
+  Match.orElse((search) => `?${search}`),
+);
+
+const redirectCode = Match.type<boolean>().pipe(
+  Match.when(true, () => 301 as const),
+  Match.orElse(() => 302 as const),
+);
+
 /** Unknown parameters may change page meaning; only known tracking fields are omitted. */
 export const substantiveSearch = (search: string): string => {
-  const params = new URLSearchParams(search.split('#', 1)[0]);
+  // URLSearchParams owns form encoding and insertion order, including repeated unknown keys.
+  const params = new URLSearchParams(withoutFragment(search));
 
-  for (const key of TRACKING_PARAMETERS) params.delete(key);
+  Array.forEach(TRACKING_PARAMETERS, (key) => params.delete(key));
 
-  const remaining = params.toString();
-
-  return remaining === '' ? '' : `?${remaining}`;
+  return searchSuffix(params.toString());
 };
 
 // Vue Router keeps a scoped name's @ literal in the address bar; encode its slash exactly once.
 export const comparisonIdentityPath = (packageName: string, from: string, to: string): string =>
-  `/${encodeURIComponent(packageName).replace(/^%40/, '@')}/${encodeURIComponent(from)}...${encodeURIComponent(to)}`;
+  `/${literalScope(encodeURIComponent(packageName))}/${encodeURIComponent(from)}...${encodeURIComponent(to)}`;
 
 export const comparisonRedirect = (
   currentPath: string,
@@ -36,10 +51,13 @@ export const comparisonRedirect = (
 ): { readonly path: string; readonly redirectCode: 301 | 302 } | undefined => {
   const path = comparisonIdentityPath(packageName, resolvedFrom, resolvedTo);
 
-  if (currentPath === path) return undefined;
-
-  return {
-    path,
-    redirectCode: requestedFrom === resolvedFrom && requestedTo === resolvedTo ? 301 : 302,
-  };
+  return Option.getOrUndefined(
+    Option.map(
+      Option.liftPredicate(path, (target) => currentPath !== target),
+      (target) => ({
+        path: target,
+        redirectCode: redirectCode(requestedFrom === resolvedFrom && requestedTo === resolvedTo),
+      }),
+    ),
+  );
 };

@@ -1,7 +1,17 @@
-import { Result, Schema } from 'effect';
+import {
+  Array,
+  flow,
+  Iterable,
+  MutableHashSet,
+  Number,
+  Option,
+  Predicate,
+  Record as Rec,
+  Result,
+  Schema,
+} from 'effect';
 import type { OtlpLogger, OtlpTracer } from 'effect/observability';
 
-import type { OtlpAttribute } from './telemetry.schema';
 import {
   HexSpanIdSchema,
   HexTraceIdSchema,
@@ -35,13 +45,6 @@ type NativeLogRecord = NonNullable<NativeScopeLogs['logRecords']>[number];
 
 type MutableNativeLogRecord = { -readonly [Key in keyof NativeLogRecord]: NativeLogRecord[Key] };
 
-type ProjectedAttribute = { key: string; value: { stringValue: string } };
-
-type NativeLogSeverity = {
-  severityNumber: NonNullable<NativeLogRecord['severityNumber']>;
-  severityText: NonNullable<NativeLogRecord['severityText']>;
-};
-
 const isHexSpanId = Schema.is(HexSpanIdSchema);
 
 const isHexTraceId = Schema.is(HexTraceIdSchema);
@@ -63,12 +66,6 @@ const isTelemetryServiceVersion = Schema.is(
   ),
 );
 
-const isNativeSeverityNumber = Schema.is(
-  Schema.Number.check(Schema.isInt(), Schema.isGreaterThanOrEqualTo(1), Schema.isLessThanOrEqualTo(24)),
-);
-
-const isNativeSeverityText = Schema.is(Schema.Literals(['Trace', 'Debug', 'Info', 'Warn', 'Error', 'Fatal']));
-
 const RESOURCE_VALUE_VALIDATORS = {
   'service.name': isTelemetryServiceName,
   'service.version': isTelemetryServiceVersion,
@@ -77,56 +74,95 @@ const RESOURCE_VALUE_VALIDATORS = {
 
 type ResourceValueKey = keyof typeof RESOURCE_VALUE_VALIDATORS;
 
-const isResourceValueKey = (key: string): key is ResourceValueKey => Object.hasOwn(RESOURCE_VALUE_VALIDATORS, key);
+const isResourceValueKey = (key: string): key is ResourceValueKey =>
+  Rec.has<string, (value: string) => boolean>(RESOURCE_VALUE_VALIDATORS, key);
 
 const decodeNativeValueString = Schema.decodeUnknownResult(Schema.Struct({ stringValue: Schema.String }), {
   errors: 'all',
   onExcessProperty: 'ignore',
 });
 
-const projectedDroppedCount = (original: number | undefined, inputCount: number, outputCount: number): number => {
-  const initial =
-    original !== undefined && Number.isInteger(original) && original >= 0 ? Math.min(original, MAX_DROPPED_COUNT) : 0;
+// Effect exposes the native integer guard; Schema.Int would additionally reject unsafe integers.
+const isDroppedCount = Schema.is(
+  Schema.Number.check(Schema.makeFilter(Number.Number.isInteger), Schema.isGreaterThanOrEqualTo(0)),
+);
 
-  return Math.min(MAX_DROPPED_COUNT, initial + inputCount - outputCount);
-};
+const projectedDroppedCount = (original: number | undefined, inputCount: number, outputCount: number): number =>
+  Number.min(
+    MAX_DROPPED_COUNT,
+    Number.subtract(
+      Number.sum(
+        Option.getOrElse(
+          Option.map(Option.filter(Option.fromUndefinedOr(original), isDroppedCount), capDroppedCount),
+          zero,
+        ),
+        inputCount,
+      ),
+      outputCount,
+    ),
+  );
 
-const readStringValue = (value: OtlpAttribute['value']): string | undefined => {
-  const envelope = Result.getOrUndefined(decodeNativeValueString(value));
+const capDroppedCount = (count: number) => Number.min(count, MAX_DROPPED_COUNT);
 
-  return envelope === undefined ? undefined : envelope.stringValue;
-};
+const zero = () => 0;
+
+const readStringValue = flow(
+  decodeNativeValueString,
+  Result.map((envelope) => envelope.stringValue),
+  Result.getOrUndefined,
+);
+
+const noValue = () => undefined;
+
+const optionResult = Result.fromOption(noValue);
 
 const projectAttributes = (attributes: ReadonlyArray<{ readonly key: string; readonly value: unknown }>) => {
-  const projected: Array<ProjectedAttribute> = [];
-  const seen = new Set<string>();
+  const seen = MutableHashSet.empty<string>();
 
-  for (const attribute of attributes) {
-    if (seen.has(attribute.key)) continue;
-    const value = sanitizeApplicationField(attribute.key, readStringValue(attribute.value));
+  return Array.fromIterable(
+    Iterable.filterMap(attributes, (attribute) =>
+      optionResult(
+        Option.flatMap(
+          Option.filter(Option.some(attribute), (item) => !MutableHashSet.has(seen, item.key)),
+          (item) =>
+            Option.map(
+              Option.fromUndefinedOr(sanitizeApplicationField(item.key, readStringValue(item.value))),
+              (value) => {
+                MutableHashSet.add(seen, item.key);
 
-    if (value === undefined) continue;
-    seen.add(attribute.key);
-    projected.push({ key: attribute.key, value: { stringValue: value } });
-  }
-
-  return projected;
+                return { key: item.key, value: { stringValue: value } };
+              },
+            ),
+        ),
+      ),
+    ),
+  );
 };
 
 const projectResource = (resource: NativeResource): NativeResource => {
-  const attributes: NativeResource['attributes'] = [];
-  const seen = new Set<string>();
+  const seen = MutableHashSet.empty<string>();
 
-  for (const attribute of resource.attributes) {
-    const validate = isResourceValueKey(attribute.key) ? RESOURCE_VALUE_VALIDATORS[attribute.key] : undefined;
+  const attributes = Array.fromIterable(
+    Iterable.filterMap(resource.attributes, (attribute) =>
+      optionResult(
+        Option.flatMap(
+          Option.filter(
+            Option.filter(Option.some(attribute.key), isResourceValueKey),
+            (key) => !MutableHashSet.has(seen, key),
+          ),
+          (key) =>
+            Option.map(
+              Option.filter(Option.fromUndefinedOr(readStringValue(attribute.value)), RESOURCE_VALUE_VALIDATORS[key]),
+              (value) => {
+                MutableHashSet.add(seen, key);
 
-    if (validate === undefined || seen.has(attribute.key)) continue;
-    const value = readStringValue(attribute.value);
-
-    if (value === undefined || !validate(value)) continue;
-    seen.add(attribute.key);
-    attributes.push({ key: attribute.key, value: { stringValue: value } });
-  }
+                return { key, value: { stringValue: value } };
+              },
+            ),
+        ),
+      ),
+    ),
+  );
 
   return {
     attributes,
@@ -138,191 +174,199 @@ const projectResource = (resource: NativeResource): NativeResource => {
   };
 };
 
-const projectSpanLinks = (sourceLinks: NativeSpan['links']): NativeSpan['links'] => {
-  const links: NativeSpan['links'] = [];
+const isValidLink = Predicate.and(
+  (link: NativeSpan['links'][number]) => isHexTraceId(link.traceId),
+  (link: NativeSpan['links'][number]) => isHexSpanId(link.spanId),
+);
 
-  for (const link of sourceLinks) {
-    if (links.length >= MAX_LINKS) break;
+const projectSpanLink = (link: NativeSpan['links'][number]) =>
+  optionResult(
+    Option.map(Option.filter(Option.some(link), isValidLink), (valid) => {
+      const attributes = projectAttributes(valid.attributes);
 
-    if (!isHexTraceId(link.traceId) || !isHexSpanId(link.spanId)) continue;
-    const attributes = projectAttributes(link.attributes);
-    links.push({
-      traceId: link.traceId,
-      spanId: link.spanId,
-      attributes,
-      droppedAttributesCount: projectedDroppedCount(
-        link.droppedAttributesCount,
-        link.attributes.length,
-        attributes.length,
-      ),
-    });
-  }
+      return {
+        traceId: valid.traceId,
+        spanId: valid.spanId,
+        attributes,
+        droppedAttributesCount: projectedDroppedCount(
+          valid.droppedAttributesCount,
+          valid.attributes.length,
+          attributes.length,
+        ),
+      };
+    }),
+  );
 
-  return links;
+// Link bounds count accepted links; group/record bounds count source positions, including holes.
+const projectSpanLinks = (sourceLinks: NativeSpan['links']): NativeSpan['links'] =>
+  Array.fromIterable(Iterable.take(Iterable.filterMap(sourceLinks, projectSpanLink), MAX_LINKS));
+
+const isValidSpan = Predicate.and(
+  (span: NativeSpan) => isTelemetrySpanName(span.name),
+  Predicate.and(
+    (span: NativeSpan) => isHexTraceId(span.traceId),
+    (span: NativeSpan) => isHexSpanId(span.spanId),
+  ),
+);
+
+const projectSpan = (span: NativeSpan) =>
+  optionResult(
+    Option.map(Option.filter(Option.some(span), isValidSpan), (valid): NativeSpan => {
+      const attributes = projectAttributes(valid.attributes);
+      const links = projectSpanLinks(valid.links);
+
+      return {
+        traceId: valid.traceId,
+        spanId: valid.spanId,
+        parentSpanId: Option.getOrUndefined(Option.filter(Option.fromUndefinedOr(valid.parentSpanId), isHexSpanId)),
+        name: valid.name,
+        kind: valid.kind,
+        startTimeUnixNano: valid.startTimeUnixNano,
+        endTimeUnixNano: valid.endTimeUnixNano,
+        attributes,
+        droppedAttributesCount: projectedDroppedCount(
+          valid.droppedAttributesCount,
+          valid.attributes.length,
+          attributes.length,
+        ),
+        events: [],
+        droppedEventsCount: projectedDroppedCount(valid.droppedEventsCount, valid.events.length, 0),
+        status: { code: valid.status.code },
+        links,
+        droppedLinksCount: projectedDroppedCount(valid.droppedLinksCount, valid.links.length, links.length),
+      };
+    }),
+  );
+
+const projectPresentSpan = (span: NativeSpan | undefined) =>
+  Result.flatMap(optionResult(Option.fromUndefinedOr(span)), projectSpan);
+
+const projectScopeSpans = (scopeSpan: NativeScopeSpan) =>
+  optionResult(
+    Option.flatMap(Option.filter(Option.some(scopeSpan.scope.name), isTelemetryInstrumentationName), (name) => {
+      const spans = Array.fromIterable(
+        Iterable.filterMap(Iterable.take(scopeSpan.spans, MAX_RECORDS), projectPresentSpan),
+      );
+
+      return Option.map(Option.filter(Option.some(spans), Array.isArrayNonEmpty), (spans) => ({
+        scope: { name },
+        spans,
+      }));
+    }),
+  );
+
+const projectPresentScopeSpans = (scope: NativeScopeSpan | undefined) =>
+  Result.flatMap(optionResult(Option.fromUndefinedOr(scope)), projectScopeSpans);
+
+const projectResourceSpans = (resourceSpan: NativeResourceSpan) => {
+  const scopeSpans = Array.fromIterable(
+    Iterable.filterMap(Iterable.take(resourceSpan.scopeSpans, MAX_SCOPE_GROUPS), projectPresentScopeSpans),
+  );
+
+  return optionResult(
+    Option.map(Option.filter(Option.some(scopeSpans), Array.isArrayNonEmpty), (scopeSpans) => ({
+      resource: projectResource(resourceSpan.resource),
+      scopeSpans,
+    })),
+  );
 };
 
-const projectSpan = (span: NativeSpan): NativeSpan | undefined => {
-  if (!isTelemetrySpanName(span.name) || !isHexTraceId(span.traceId) || !isHexSpanId(span.spanId)) {
-    return undefined;
-  }
+const projectPresentResourceSpans = (resource: NativeResourceSpan | undefined) =>
+  Result.flatMap(optionResult(Option.fromUndefinedOr(resource)), projectResourceSpans);
 
-  const attributes = projectAttributes(span.attributes);
-  const links = projectSpanLinks(span.links);
+export const sanitizeTelemetryTraces = (data: OtlpTracer.TraceData): OtlpTracer.TraceData => ({
+  resourceSpans: Array.fromIterable(
+    Iterable.filterMap(Iterable.take(data.resourceSpans, MAX_RESOURCE_GROUPS), projectPresentResourceSpans),
+  ),
+});
 
-  return {
-    traceId: span.traceId,
-    spanId: span.spanId,
-    parentSpanId: isHexSpanId(span.parentSpanId) ? span.parentSpanId : undefined,
-    name: span.name,
-    kind: span.kind,
-    startTimeUnixNano: span.startTimeUnixNano,
-    endTimeUnixNano: span.endTimeUnixNano,
-    attributes,
-    droppedAttributesCount: projectedDroppedCount(
-      span.droppedAttributesCount,
-      span.attributes.length,
-      attributes.length,
+const hasValidLogSeverity = Schema.is(
+  Schema.Struct({
+    severityNumber: Schema.Number.check(
+      Schema.isInt(),
+      Schema.isGreaterThanOrEqualTo(1),
+      Schema.isLessThanOrEqualTo(24),
     ),
-    events: [],
-    droppedEventsCount: projectedDroppedCount(span.droppedEventsCount, span.events.length, 0),
-    status: { code: span.status.code },
-    links,
-    droppedLinksCount: projectedDroppedCount(span.droppedLinksCount, span.links.length, links.length),
-  };
-};
+    severityText: Schema.Literals(['Trace', 'Debug', 'Info', 'Warn', 'Error', 'Fatal']),
+  }),
+);
 
-const projectScopeSpans = (scopeSpan: NativeScopeSpan): NativeScopeSpan | undefined => {
-  if (!isTelemetryInstrumentationName(scopeSpan.scope.name)) return undefined;
-  const spans: Array<NativeSpan> = [];
+const projectLogRecord = (record: NativeLogRecord) =>
+  optionResult(
+    Option.flatMap(Option.filter(Option.fromUndefinedOr(readStringValue(record.body)), isTelemetryLogMessage), (body) =>
+      Option.map(Option.filter(Option.some(record), hasValidLogSeverity), (valid): NativeLogRecord => {
+        const attributes = projectAttributes(valid.attributes);
 
-  for (let index = 0; index < scopeSpan.spans.length && index < MAX_RECORDS; index++) {
-    const span = scopeSpan.spans[index];
+        const projected: MutableNativeLogRecord = {
+          timeUnixNano: valid.timeUnixNano,
+          observedTimeUnixNano: valid.observedTimeUnixNano,
+          severityNumber: valid.severityNumber,
+          severityText: valid.severityText,
+          body: { stringValue: body },
+          attributes,
+          droppedAttributesCount: projectedDroppedCount(
+            valid.droppedAttributesCount,
+            valid.attributes.length,
+            attributes.length,
+          ),
+        };
 
-    if (span === undefined) continue;
-    const projected = projectSpan(span);
+        // Native SDK optional fields must be assigned only when present; undefined is observably different.
+        Option.map(Option.filter(Option.fromUndefinedOr(valid.traceId), isHexTraceId), (traceId) => {
+          projected.traceId = traceId;
+        });
+        Option.map(Option.filter(Option.fromUndefinedOr(valid.spanId), isHexSpanId), (spanId) => {
+          projected.spanId = spanId;
+        });
 
-    if (projected !== undefined) spans.push(projected);
-  }
-
-  return spans.length === 0 ? undefined : { scope: { name: scopeSpan.scope.name }, spans };
-};
-
-const projectResourceSpans = (resourceSpan: NativeResourceSpan): NativeResourceSpan | undefined => {
-  const scopeSpans: Array<NativeScopeSpan> = [];
-
-  for (let index = 0; index < resourceSpan.scopeSpans.length && index < MAX_SCOPE_GROUPS; index++) {
-    const scopeSpan = resourceSpan.scopeSpans[index];
-
-    if (scopeSpan === undefined) continue;
-    const projected = projectScopeSpans(scopeSpan);
-
-    if (projected !== undefined) scopeSpans.push(projected);
-  }
-
-  return scopeSpans.length === 0 ? undefined : { resource: projectResource(resourceSpan.resource), scopeSpans };
-};
-
-export const sanitizeTelemetryTraces = (data: OtlpTracer.TraceData): OtlpTracer.TraceData => {
-  const resourceSpans: Array<NativeResourceSpan> = [];
-
-  for (let index = 0; index < data.resourceSpans.length && index < MAX_RESOURCE_GROUPS; index++) {
-    const resourceSpan = data.resourceSpans[index];
-
-    if (resourceSpan === undefined) continue;
-    const projected = projectResourceSpans(resourceSpan);
-
-    if (projected !== undefined) resourceSpans.push(projected);
-  }
-
-  return { resourceSpans };
-};
-
-const hasValidLogSeverity = (record: NativeLogRecord): record is NativeLogRecord & NativeLogSeverity =>
-  record.severityNumber !== undefined &&
-  isNativeSeverityNumber(record.severityNumber) &&
-  record.severityText !== undefined &&
-  isNativeSeverityText(record.severityText);
-
-const projectLogRecord = (record: NativeLogRecord): NativeLogRecord | undefined => {
-  const body = readStringValue(record.body);
-
-  if (body === undefined || !isTelemetryLogMessage(body) || !hasValidLogSeverity(record)) return undefined;
-  const attributes = projectAttributes(record.attributes);
-  const traceId = record.traceId !== undefined && isHexTraceId(record.traceId) ? record.traceId : undefined;
-  const spanId = record.spanId !== undefined && isHexSpanId(record.spanId) ? record.spanId : undefined;
-
-  const projected: MutableNativeLogRecord = {
-    timeUnixNano: record.timeUnixNano,
-    observedTimeUnixNano: record.observedTimeUnixNano,
-    severityNumber: record.severityNumber,
-    severityText: record.severityText,
-    body: { stringValue: body },
-    attributes,
-    droppedAttributesCount: projectedDroppedCount(
-      record.droppedAttributesCount,
-      record.attributes.length,
-      attributes.length,
+        return projected;
+      }),
     ),
-  };
+  );
 
-  // Absent IDs stay absent (not undefined) so the strict shared decoder sees the same key presence as before.
-  if (traceId !== undefined) projected.traceId = traceId;
+const projectPresentLogRecord = (record: NativeLogRecord | undefined) =>
+  Result.flatMap(optionResult(Option.fromUndefinedOr(record)), projectLogRecord);
 
-  if (spanId !== undefined) projected.spanId = spanId;
+const projectScopeLogs = (scopeLog: NativeScopeLogs) =>
+  optionResult(
+    Option.flatMap(
+      Option.filter(Option.fromUndefinedOr(scopeLog.scope?.name), isTelemetryInstrumentationName),
+      (name) =>
+        Option.flatMap(Option.fromUndefinedOr(scopeLog.logRecords), (records) => {
+          const logRecords = Array.fromIterable(
+            Iterable.filterMap(Iterable.take(records, MAX_RECORDS), projectPresentLogRecord),
+          );
 
-  return projected;
-};
+          return Option.map(Option.filter(Option.some(logRecords), Array.isArrayNonEmpty), (logRecords) => ({
+            scope: { name },
+            logRecords,
+          }));
+        }),
+    ),
+  );
 
-const projectScopeLogs = (scopeLog: NativeScopeLogs): NativeScopeLogs | undefined => {
-  const scopeName = scopeLog.scope?.name;
+const projectPresentScopeLogs = (scope: NativeScopeLogs | undefined) =>
+  Result.flatMap(optionResult(Option.fromUndefinedOr(scope)), projectScopeLogs);
 
-  if (scopeName === undefined || !isTelemetryInstrumentationName(scopeName)) return undefined;
-  const sourceRecords = scopeLog.logRecords;
+const projectResourceLogs = (resourceLog: NativeResourceLogs) =>
+  optionResult(
+    Option.flatMap(Option.fromUndefinedOr(resourceLog.resource), (resource) => {
+      const scopeLogs = Array.fromIterable(
+        Iterable.filterMap(Iterable.take(resourceLog.scopeLogs, MAX_SCOPE_GROUPS), projectPresentScopeLogs),
+      );
 
-  if (sourceRecords === undefined) return undefined;
-  const logRecords: Array<NativeLogRecord> = [];
+      return Option.map(Option.filter(Option.some(scopeLogs), Array.isArrayNonEmpty), (scopeLogs) => ({
+        resource: projectResource(resource),
+        scopeLogs,
+      }));
+    }),
+  );
 
-  for (let index = 0; index < sourceRecords.length && index < MAX_RECORDS; index++) {
-    const record = sourceRecords[index];
+const projectPresentResourceLogs = (resource: NativeResourceLogs | undefined) =>
+  Result.flatMap(optionResult(Option.fromUndefinedOr(resource)), projectResourceLogs);
 
-    if (record === undefined) continue;
-    const projected = projectLogRecord(record);
-
-    if (projected !== undefined) logRecords.push(projected);
-  }
-
-  return logRecords.length === 0 ? undefined : { scope: { name: scopeName }, logRecords };
-};
-
-const projectResourceLogs = (resourceLog: NativeResourceLogs): NativeResourceLogs | undefined => {
-  const resource = resourceLog.resource;
-
-  if (resource === undefined) return undefined;
-  const scopeLogs: Array<NativeScopeLogs> = [];
-
-  for (let index = 0; index < resourceLog.scopeLogs.length && index < MAX_SCOPE_GROUPS; index++) {
-    const scopeLog = resourceLog.scopeLogs[index];
-
-    if (scopeLog === undefined) continue;
-    const projected = projectScopeLogs(scopeLog);
-
-    if (projected !== undefined) scopeLogs.push(projected);
-  }
-
-  return scopeLogs.length === 0 ? undefined : { resource: projectResource(resource), scopeLogs };
-};
-
-export const sanitizeTelemetryLogs = (data: OtlpLogger.LogsData): OtlpLogger.LogsData => {
-  const resourceLogs: Array<NativeResourceLogs> = [];
-
-  for (let index = 0; index < data.resourceLogs.length && index < MAX_RESOURCE_GROUPS; index++) {
-    const resourceLog = data.resourceLogs[index];
-
-    if (resourceLog === undefined) continue;
-    const projected = projectResourceLogs(resourceLog);
-
-    if (projected !== undefined) resourceLogs.push(projected);
-  }
-
-  return { resourceLogs };
-};
+export const sanitizeTelemetryLogs = (data: OtlpLogger.LogsData): OtlpLogger.LogsData => ({
+  resourceLogs: Array.fromIterable(
+    Iterable.filterMap(Iterable.take(data.resourceLogs, MAX_RESOURCE_GROUPS), projectPresentResourceLogs),
+  ),
+});

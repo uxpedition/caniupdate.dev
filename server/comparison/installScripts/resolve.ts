@@ -1,7 +1,21 @@
 import { isBuiltin } from 'node:module';
 import { posix } from 'node:path';
 
-import { Array, Effect, Iterable, Match, Option, Order, Predicate, Ref, Schema, String as EffectString } from 'effect';
+import {
+  Array,
+  Effect,
+  Iterable,
+  Match,
+  MutableHashMap,
+  MutableHashSet,
+  Number as Num,
+  Option,
+  Order,
+  Predicate,
+  Ref,
+  Schema,
+  String as EffectString,
+} from 'effect';
 
 import type { PublishedFile } from '../../../shared/comparison/evidence/tarball.defs';
 import {
@@ -39,61 +53,104 @@ type Budget = Ref.Ref<number>;
 
 class ResolutionLimit extends Schema.TaggedError<ResolutionLimit>()('ResolutionLimit', {}) {}
 
-const NODE_CONDITIONS = new Set(['node', 'node-addons', 'module-sync', 'default']);
+const NODE_CONDITIONS = MutableHashSet.make('node', 'node-addons', 'module-sync', 'default');
 
 const EXTENSIONS = ['.js', '.json', '.node'];
 
+const splitPath = EffectString.split('/');
+
+const startsRelative = EffectString.startsWith('./');
+
+const startsParent = EffectString.startsWith('../');
+
+const startsHash = EffectString.startsWith('#');
+
+const containsBackslash = EffectString.includes('\\');
+
+const containsNull = EffectString.includes('\0');
+
+const containsStar = EffectString.includes('*');
+
+const endsSlash = EffectString.endsWith('/');
+
+const isEncodedSeparator = Schema.is(Schema.String.check(Schema.isPattern(/%2f|%5c/i)));
+
+const isInvalidExternalTarget = Schema.is(Schema.String.check(Schema.isPattern(/^(?:[.#/]|[a-z][a-z\d+.-]*:)/i)));
+
+const isArrayIndex = Schema.is(
+  Schema.Number.check(Schema.isInt(), Schema.isBetween({ minimum: 0, maximum: 0xfffffffe })),
+);
+
+const urlSuffix = EffectString.search(/[?#]/);
+
+const starIndex = EffectString.indexOf('*');
+
+const lastStarIndex = EffectString.lastIndexOf('*');
+
+const sliceAfterDot = EffectString.slice(2);
+
+const startsScope = EffectString.startsWith('@');
+
+const startsDot = EffectString.startsWith('.');
+
+const doesNotStartDot = Predicate.not(startsDot);
+
+const missingIndex = () => -1;
+
 const step = Effect.fnUntraced(function* (budget: Budget): Effect.fn.Return<void, ResolutionLimit> {
-  if ((yield* Ref.updateAndGet(budget, (remaining) => remaining - 1)) < 0) return yield* new ResolutionLimit();
+  if ((yield* Ref.updateAndGet(budget, Num.decrement)) < 0) return yield* new ResolutionLimit();
 });
 
 const unresolved = (reason: string): ImportResolution => ({ kind: 'unresolved', reason });
 
 const insidePackage = (path: string): boolean =>
-  path !== '..' &&
-  !path.startsWith('../') &&
-  !posix.isAbsolute(path) &&
-  !Array.contains(path.split('/'), 'node_modules');
+  path !== '..' && !startsParent(path) && !posix.isAbsolute(path) && !Array.contains(splitPath(path), 'node_modules');
 
 const decodedPath = Effect.fnUntraced(function* (target: string): Effect.fn.Return<string | undefined> {
-  if (target.includes('\\') || target.includes('\0') || /%2f|%5c/i.test(target)) return undefined;
+  if (containsBackslash(target) || containsNull(target) || isEncodedSeparator(target)) return undefined;
 
   return yield* Effect.try(() => decodeURIComponent(target)).pipe(
-    Effect.map((decoded) => (decoded.includes('\0') ? undefined : decoded)),
+    Effect.map((decoded) => (containsNull(decoded) ? undefined : decoded)),
     Effect.catch(() => Effect.succeed(undefined)),
   );
 });
 
 const urlPath = Effect.fnUntraced(function* (target: string): Effect.fn.Return<string | undefined, ResolutionLimit> {
-  const suffix = target.search(/[?#]/);
+  const suffix = Option.getOrUndefined(urlSuffix(target));
 
-  return yield* decodedPath(suffix < 0 ? target : target.slice(0, suffix));
+  return yield* decodedPath(suffix === undefined ? target : EffectString.slice(0, suffix)(target));
 });
 
 const external = (target: string): ImportResolution => {
+  // Effect String.split has no limit parameter; retain bounded extraction without allocating discarded subpath segments.
   const [first, second] = target.split('/', 2);
-  const name = target.startsWith('@') ? `${first}/${second ?? ''}` : first;
+  const name = startsScope(target) ? `${first}/${second ?? ''}` : first;
 
-  return Match.value(name).pipe(
-    Match.when(isPackageName, (name): ImportResolution => ({ kind: 'external', name })),
-    Match.orElse(() => unresolved('Import path could not be resolved')),
-  );
+  return isPackageName(name) ? { kind: 'external', name } : unresolved('Import path could not be resolved');
 };
 
 const patternMatch = (candidate: string, key: string): string | undefined => {
-  const star = candidate.indexOf('*');
+  const star = Option.getOrUndefined(starIndex(candidate));
 
-  if (star < 0 || star !== candidate.lastIndexOf('*')) return undefined;
+  if (star === undefined || star !== Option.getOrUndefined(lastStarIndex(candidate))) return undefined;
   const prefix = EffectString.slice(0, star)(candidate);
-  const suffix = EffectString.slice(star + 1)(candidate);
+  const suffix = EffectString.slice(Num.increment(star))(candidate);
 
-  if (!key.startsWith(prefix) || !key.endsWith(suffix) || key.length <= prefix.length + suffix.length) return undefined;
+  if (
+    !EffectString.startsWith(prefix)(key) ||
+    !EffectString.endsWith(suffix)(key) ||
+    EffectString.length(key) <= Num.sum(EffectString.length(prefix), EffectString.length(suffix))
+  )
+    return undefined;
 
-  return EffectString.slice(star, key.length - suffix.length)(key);
+  return EffectString.slice(star, Num.subtract(EffectString.length(key), EffectString.length(suffix)))(key);
 };
 
 const moreSpecific = (candidate: string, current: string): boolean =>
-  (Order.Number(candidate.indexOf('*'), current.indexOf('*')) || Order.Number(candidate.length, current.length)) > 0;
+  (Order.Number(
+    Option.getOrElse(starIndex(candidate), missingIndex),
+    Option.getOrElse(starIndex(current), missingIndex),
+  ) || Order.Number(EffectString.length(candidate), EffectString.length(current))) > 0;
 
 // Node map order and pattern precedence: https://nodejs.org/api/packages.html#subpath-patterns
 const mapEntry = Effect.fnUntraced(function* (
@@ -101,10 +158,10 @@ const mapEntry = Effect.fnUntraced(function* (
   key: string,
   budget: Budget,
 ): Effect.fn.Return<Mapping | undefined, ResolutionLimit> {
-  if (key.endsWith('/') || key === '#') return undefined;
+  if (endsSlash(key) || key === '#') return undefined;
   const exact = map[key];
 
-  if (exact !== undefined && !key.includes('*')) return { value: exact };
+  if (exact !== undefined && !containsStar(key)) return { value: exact };
   let best: string | undefined;
   let result: Mapping | undefined;
 
@@ -127,18 +184,17 @@ const stringTarget = Effect.fnUntraced(function* (
   internal: boolean,
   pattern: string | undefined,
 ): Effect.fn.Return<Target, ResolutionLimit> {
-  const target = pattern === undefined ? value : value.replaceAll('*', pattern);
+  const target = pattern === undefined ? value : EffectString.replaceAll('*', pattern)(value);
 
-  if (!target.startsWith('./'))
-    return internal && !/^(?:[.#/]|[a-z][a-z\d+.-]*:)/i.test(target) ? { target } : { invalid: true };
+  if (!startsRelative(target)) return internal && !isInvalidExternalTarget(target) ? { target } : { invalid: true };
   const decoded = yield* decodedPath(target);
 
   if (!decoded) return { invalid: true };
 
-  const invalid = decoded
-    .slice(2)
-    .split('/')
-    .some((part) => !part || part === '.' || part === '..' || part.toLowerCase() === 'node_modules');
+  const invalid = Array.some(
+    splitPath(sliceAfterDot(decoded)),
+    (part) => !part || part === '.' || part === '..' || EffectString.toLowerCase(part) === 'node_modules',
+  );
 
   return invalid ? { invalid: true } : { target };
 });
@@ -154,7 +210,7 @@ const arrayTarget = Effect.fnUntraced(function* (
   let last: Target = null;
 
   for (const value of values) {
-    const selected = yield* selectTarget(value, mode, internal, pattern, budget, depth + 1);
+    const selected = yield* selectTarget(value, mode, internal, pattern, budget, Num.increment(depth));
 
     if (selected === null || (selected && 'target' in selected)) return selected;
 
@@ -175,13 +231,12 @@ const conditionalTarget = Effect.fnUntraced(function* (
   for (const [condition, value] of Object.entries(values)) {
     yield* step(budget);
 
-    const index = Number(condition);
+    const index = Num.Number(condition);
 
-    if (Number.isInteger(index) && index >= 0 && index < 0xffffffff && String(index) === condition)
-      return { invalid: true };
+    if (isArrayIndex(index) && String(index) === condition) return { invalid: true };
 
-    if (condition !== mode && !NODE_CONDITIONS.has(condition)) continue;
-    const selected = yield* selectTarget(value, mode, internal, pattern, budget, depth + 1);
+    if (condition !== mode && !MutableHashSet.has(NODE_CONDITIONS, condition)) continue;
+    const selected = yield* selectTarget(value, mode, internal, pattern, budget, Num.increment(depth));
 
     if (selected !== undefined) return selected;
   }
@@ -223,8 +278,8 @@ const exportsEntry = Effect.fnUntraced(function* (
 
   const keys = Object.keys(exports);
 
-  if (keys.some((name) => name.startsWith('.'))) {
-    if (keys.some((name) => !name.startsWith('.'))) return undefined;
+  if (Array.some(keys, startsDot)) {
+    if (Array.some(keys, doesNotStartDot)) return undefined;
 
     return yield* mapEntry(exports, key, budget);
   }
@@ -233,15 +288,12 @@ const exportsEntry = Effect.fnUntraced(function* (
 });
 
 const selfReference = (specifier: string, name: Schema.Json | undefined): boolean =>
-  Match.value(name).pipe(
-    Match.when(Predicate.isString, (name) => specifier === name || specifier.startsWith(`${name}/`)),
-    Match.orElse(() => false),
-  );
+  Predicate.isString(name) && (specifier === name || EffectString.startsWith(`${name}/`)(specifier));
 
 type ResolverState = {
-  files: ReadonlyMap<string, PublishedFile>;
-  sources: ReadonlyMap<string, string>;
-  manifests: Map<string, Scope>;
+  files: MutableHashMap.MutableHashMap<string, PublishedFile>;
+  sources: MutableHashMap.MutableHashMap<string, string>;
+  manifests: MutableHashMap.MutableHashMap<string, Scope>;
   budget: Budget;
 };
 
@@ -249,22 +301,24 @@ const manifestAt = Effect.fnUntraced(function* (
   root: string,
   state: ResolverState,
 ): Effect.fn.Return<Scope, ResolutionLimit> {
-  const cached = state.manifests.get(root);
+  const cached = Option.getOrUndefined(MutableHashMap.get(state.manifests, root));
 
   if (cached) return cached;
 
   const path = posix.join(root, 'package.json');
-  const source = state.sources.get(path);
+  const source = Option.getOrUndefined(MutableHashMap.get(state.sources, path));
 
   const scope: Scope =
-    state.files.get(path)?.type !== 'file' || source === undefined || source.length > 256 * 1024
+    Option.getOrUndefined(MutableHashMap.get(state.files, path))?.type !== 'file' ||
+    source === undefined ||
+    EffectString.length(source) > 256 * 1024
       ? { reason: `Package metadata unavailable or invalid: ${path}` }
       : yield* decodeManifest(source).pipe(
           Effect.map((manifest): Scope => ({ root, manifest })),
           Effect.catch(() => Effect.succeed<Scope>({ reason: `Package metadata unavailable or invalid: ${path}` })),
         );
 
-  state.manifests.set(root, scope);
+  MutableHashMap.set(state.manifests, root, scope);
 
   return scope;
 });
@@ -278,7 +332,7 @@ const scopeFor = Effect.fnUntraced(function* (
   for (;;) {
     yield* step(state.budget);
 
-    if (state.files.has(posix.join(root, 'package.json'))) return yield* manifestAt(root, state);
+    if (MutableHashMap.has(state.files, posix.join(root, 'package.json'))) return yield* manifestAt(root, state);
 
     if (root === '.') return undefined;
 
@@ -286,23 +340,29 @@ const scopeFor = Effect.fnUntraced(function* (
   }
 });
 
-const fileAt = (path: string, files: ReadonlyMap<string, PublishedFile>): ImportResolution | undefined => {
+const fileAt = (
+  path: string,
+  files: MutableHashMap.MutableHashMap<string, PublishedFile>,
+): ImportResolution | undefined => {
   if (!insidePackage(path)) return unresolved('Import points outside the package or into a dependency');
 
   for (let parent = posix.dirname(path); parent !== '.'; parent = posix.dirname(parent)) {
-    const ancestor = files.get(parent);
+    const ancestor = Option.getOrUndefined(MutableHashMap.get(files, parent));
 
     if (ancestor && ancestor.type !== 'directory') return unresolved('Linked or non-directory paths were not followed');
   }
 
-  return Match.value(files.get(path)).pipe(
+  return Match.value(Option.getOrUndefined(MutableHashMap.get(files, path))).pipe(
     Match.when({ type: 'file' }, (): ImportResolution => ({ kind: 'local', path })),
     Match.whenOr({ type: 'symlink' }, { type: 'link' }, () => unresolved('Linked files were not followed')),
     Match.orElse(() => undefined),
   );
 };
 
-const requireFile = (path: string, files: ReadonlyMap<string, PublishedFile>): ImportResolution | undefined =>
+const requireFile = (
+  path: string,
+  files: MutableHashMap.MutableHashMap<string, PublishedFile>,
+): ImportResolution | undefined =>
   fileAt(path, files) ??
   Option.getOrUndefined(
     Array.findFirst(
@@ -311,7 +371,10 @@ const requireFile = (path: string, files: ReadonlyMap<string, PublishedFile>): I
     ),
   );
 
-const directoryIndex = (path: string, files: ReadonlyMap<string, PublishedFile>): ImportResolution | undefined =>
+const directoryIndex = (
+  path: string,
+  files: MutableHashMap.MutableHashMap<string, PublishedFile>,
+): ImportResolution | undefined =>
   Option.getOrUndefined(
     Array.findFirst(
       Iterable.map(EXTENSIONS, (extension) => fileAt(posix.join(path, `index${extension}`), files)),
@@ -323,7 +386,7 @@ const directoryMain = Effect.fnUntraced(function* (
   path: string,
   state: ResolverState,
 ): Effect.fn.Return<ImportResolution | undefined, ResolutionLimit> {
-  if (!state.files.has(posix.join(path, 'package.json'))) return undefined;
+  if (!MutableHashMap.has(state.files, posix.join(path, 'package.json'))) return undefined;
 
   const scope = yield* manifestAt(path, state);
 
@@ -333,7 +396,7 @@ const directoryMain = Effect.fnUntraced(function* (
 
   if (!Predicate.isString(main) || !main) return undefined;
 
-  if (main.includes('\\') || main.includes('\0')) return unresolved('Package entry path could not be resolved');
+  if (containsBackslash(main) || containsNull(main)) return unresolved('Package entry path could not be resolved');
 
   const target = posix.normalize(posix.join(path, main));
 
@@ -374,7 +437,7 @@ const mappedImport = Effect.fnUntraced(function* (
   mode: Mode,
   state: ResolverState,
 ): Effect.fn.Return<ImportResolution, ResolutionLimit> {
-  const internal = specifier.startsWith('#');
+  const internal = startsHash(specifier);
   let entry: Mapping | undefined;
 
   if (internal) {
@@ -384,7 +447,7 @@ const mappedImport = Effect.fnUntraced(function* (
 
     if (!Predicate.isString(name)) return unresolved('Package name unavailable');
 
-    const key = specifier === name ? '.' : `.${specifier.slice(name.length)}`;
+    const key = specifier === name ? '.' : `.${EffectString.slice(EffectString.length(name))(specifier)}`;
     entry = yield* exportsEntry(scope.manifest.exports, key, state.budget);
   }
 
@@ -397,7 +460,7 @@ const mappedImport = Effect.fnUntraced(function* (
 
   const from = posix.join(scope.root, 'package.json');
 
-  if (selected.target.startsWith('./')) return yield* relativeImport(selected.target, from, 'import', state);
+  if (startsRelative(selected.target)) return yield* relativeImport(selected.target, from, 'import', state);
 
   return yield* resolve(selected.target, from, mode, state);
 });
@@ -412,28 +475,25 @@ const resolve = Effect.fnUntraced(function* (
 
   yield* step(state.budget);
 
-  if (specifier.startsWith('./') || specifier.startsWith('../'))
-    return yield* relativeImport(specifier, from, mode, state);
+  if (startsRelative(specifier) || startsParent(specifier)) return yield* relativeImport(specifier, from, mode, state);
 
   const scope = yield* scopeFor(from, state);
 
   if (!scope)
-    return specifier.startsWith('#')
-      ? unresolved('Package metadata needed to resolve this import')
-      : external(specifier);
+    return startsHash(specifier) ? unresolved('Package metadata needed to resolve this import') : external(specifier);
 
   if ('reason' in scope) return unresolved(scope.reason);
 
-  if (!specifier.startsWith('#') && !selfReference(specifier, scope.manifest.name)) return external(specifier);
+  if (!startsHash(specifier) && !selfReference(specifier, scope.manifest.name)) return external(specifier);
 
   return yield* mappedImport(scope, specifier, mode, state);
 });
 
 export const createImportResolver = Effect.fnUntraced(function* (
-  files: ReadonlyMap<string, PublishedFile>,
-  sources: ReadonlyMap<string, string>,
+  files: MutableHashMap.MutableHashMap<string, PublishedFile>,
+  sources: MutableHashMap.MutableHashMap<string, string>,
 ): Effect.fn.Return<ImportResolver> {
-  const state: ResolverState = { files, sources, manifests: new Map(), budget: yield* Ref.make(8192) };
+  const state: ResolverState = { files, sources, manifests: MutableHashMap.empty(), budget: yield* Ref.make(8192) };
 
   return (specifier, from, mode) =>
     resolve(specifier, from, mode, state).pipe(

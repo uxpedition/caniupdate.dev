@@ -2,6 +2,7 @@ import { Effect, Schema } from 'effect';
 import { HttpClient, HttpClientResponse } from 'effect/http';
 import { describe, expect, it } from 'vitest';
 
+import { isSafeRef } from './_internals/releaseSelection';
 import { getPackageReleaseNotes } from './releaseNotes';
 
 type ManifestOptions = {
@@ -70,7 +71,7 @@ function releaseAndChangelogResponses(releases: Schema.Json, changelog: string |
         return changelog instanceof Response ? changelog : new Response(changelog);
       }
 
-      const directory = url.pathname.split('/contents/')[1] ?? '';
+      const directory = decodeURIComponent(url.pathname.split('/contents/')[1] ?? '');
 
       return Response.json([
         { name: 'CHANGELOG.md', path: `${directory ? `${directory}/` : ''}CHANGELOG.md`, type: 'file' },
@@ -81,7 +82,31 @@ function releaseAndChangelogResponses(releases: Schema.Json, changelog: string |
   };
 }
 
+describe('fallback ref bounds', () => {
+  it.each([
+    ['a'.repeat(512), true],
+    ['a'.repeat(513), false],
+    ['😀'.repeat(256), true],
+    [`${'😀'.repeat(256)}x`, false],
+  ])('checks the UTF-16 length of %j', (ref, expected) => {
+    expect(isSafeRef(ref)).toBe(expected);
+  });
+});
+
 describe('getPackageReleaseNotes', () => {
+  it('excludes a release whose upper-bound prerelease comparison overflows to NaN', async () => {
+    const target = `1.0.0-${'9'.repeat(350)}`;
+    const repository = 'https://github.com/acme/widgets';
+
+    const { result } = run(
+      manifest('0.0.0', { repository }),
+      manifest(target, { repository, gitHead: 'a'.repeat(40) }),
+      releaseAndChangelogResponses([release('v0.1.0'), release(`v${target}`, { prerelease: true })]),
+    );
+
+    expect((await result).releases.map(({ version }) => version)).toEqual(['0.1.0']);
+  });
+
   it('matches the semver interval, keeps prereleases, excludes drafts, and reads a gitHead-pinned changelog', async () => {
     const { calls, result } = run(
       manifest('1.0.0', {
@@ -133,6 +158,88 @@ describe('getPackageReleaseNotes', () => {
         .filter((url) => url.includes('/contents/'))
         .every((url) => url.includes('ref=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa')),
     ).toBe(true);
+  });
+
+  it('retains duplicate semver matches in listing order within ascending precedence ties', async () => {
+    const repository = 'https://github.com/acme/widgets';
+    const from = Object.freeze(manifest('1.0.0', { repository }));
+
+    const to = Object.freeze(manifest('1.2.0', { repository, gitHead: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' }));
+
+    const { result } = run(
+      from,
+      to,
+      releaseAndChangelogResponses([
+        release('v1.2.0'),
+        release('widget@1.1.0+second'),
+        release('1.1.0'),
+        release('v1.1.0+first'),
+        release('1.1.0'),
+        release('1.2.0-beta.1', { prerelease: true }),
+        release('V1.1.0'),
+        release('other@1.1.0'),
+        release('vv1.1.0'),
+        release(' 1.1.0'),
+      ]),
+    );
+
+    const notes = await result;
+
+    expect(notes.status).toBe('available');
+    expect(notes.releases.map(({ tag }) => tag)).toEqual([
+      'widget@1.1.0+second',
+      '1.1.0',
+      'v1.1.0+first',
+      '1.1.0',
+      '1.2.0-beta.1',
+      'v1.2.0',
+    ]);
+  });
+
+  it('keeps null names and untrimmed blank prose while marking the listing partial', async () => {
+    const repository = 'https://github.com/acme/widgets';
+
+    const { result } = run(
+      manifest('1.0.0', { repository }),
+      manifest('1.2.0', { repository, gitHead: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' }),
+      releaseAndChangelogResponses([
+        release('1.1.0', { name: null, body: null }),
+        release('v1.1.0', { body: ' \t\r\n' }),
+        release('1.2.0', { body: '' }),
+      ]),
+    );
+
+    const notes = await result;
+
+    expect(notes.status).toBe('partial');
+    expect(notes.releases.map(({ name, body }) => ({ name, body }))).toEqual([
+      { name: null, body: '' },
+      { name: 'v1.1.0', body: ' \t\r\n' },
+      { name: '1.2.0', body: '' },
+    ]);
+    expect(notes.changelog?.body).toBe('# Changelog\n');
+  });
+
+  it('keeps useful pinned changelog evidence when the release listing fails without leaking its response', async () => {
+    const repository = 'https://github.com/acme/widgets';
+    const respond = releaseAndChangelogResponses([], '## 1.2.0\nUpdate the adapter.');
+
+    const { result } = run(
+      manifest('1.0.0', { repository }),
+      manifest('1.2.0', { repository, gitHead: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' }),
+      (request) =>
+        new URL(request.url).pathname.endsWith('/releases')
+          ? new Response('private provider response', { status: 503 })
+          : respond(request),
+    );
+
+    const notes = await result;
+
+    expect(notes.status).toBe('partial');
+    expect(notes.releases).toEqual([]);
+    expect(notes.changelog?.body).toBe('## 1.2.0\nUpdate the adapter.');
+    expect(notes.reasons).toEqual(['GitHub releases request failed']);
+    expect(JSON.stringify(notes)).not.toContain('private provider response');
   });
 
   it('requires package-specific release tags and never substitutes a repository changelog for a monorepo package', async () => {
@@ -237,6 +344,55 @@ describe('getPackageReleaseNotes', () => {
     await expect(result).resolves.toMatchObject({ status: 'partial', releases: [], changelog: null });
   });
 
+  it('keeps the first equal-rank changelog and rejects higher-priority entries outside its directory', async () => {
+    const repository = 'https://github.com/acme/widgets';
+
+    const { calls, result } = run(
+      manifest('1.0.0', { repository }),
+      manifest('1.1.0', { repository, gitHead: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' }),
+      (request) => {
+        const url = new URL(request.url);
+
+        if (url.pathname.endsWith('/releases')) return Response.json([release('1.1.0')]);
+
+        if (url.pathname.endsWith('/contents/'))
+          return Response.json([
+            { name: 'CHANGELOG', path: 'elsewhere/CHANGELOG', type: 'file' },
+            { name: 'CHANGELOG', path: 'CHANGELOG', type: 'dir' },
+            { name: 'changelog.md', path: 'changelog.md', type: 'file' },
+            { name: 'CHANGELOG.md', path: 'CHANGELOG.md', type: 'file' },
+          ]);
+
+        return new Response(url.pathname.endsWith('/changelog.md') ? 'First changelog' : 'Wrong changelog');
+      },
+    );
+
+    expect((await result).changelog).toEqual({
+      body: 'First changelog',
+      url: 'https://github.com/acme/widgets/blob/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/changelog.md',
+      path: 'changelog.md',
+      ref: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+    });
+    expect(calls.some((url) => url.includes('/contents/CHANGELOG.md'))).toBe(false);
+  });
+
+  it('refuses ambiguous package tags instead of falling back to a verifiable bare monorepo tag', async () => {
+    const repository = { url: 'https://github.com/acme/widgets', directory: 'packages/widget' };
+
+    const { calls, result } = run(
+      manifest('1.0.0', { repository }),
+      manifest('1.1.0', { repository }),
+      releaseAndChangelogResponses([release('v1.1.0'), release('widget@1.1.0+first'), release('widget@1.1.0+second')]),
+    );
+
+    const notes = await result;
+
+    expect(notes.releases.map(({ tag }) => tag)).toEqual(['widget@1.1.0+first', 'widget@1.1.0+second']);
+    expect(notes.changelog).toBeNull();
+    expect(notes.reasons).toEqual(['no unambiguous pinned target ref is available for the changelog']);
+    expect(calls).toEqual(['https://api.github.com/repos/acme/widgets/releases?page=1&per_page=100']);
+  });
+
   it('returns unavailable without making GitHub calls for unsupported hosts or mismatched repositories', async () => {
     const noCalls = () => new Response('unexpected', { status: 500 });
 
@@ -258,6 +414,86 @@ describe('getPackageReleaseNotes', () => {
 
     await expect(mismatched.result).resolves.toMatchObject({ status: 'unavailable', releases: [], changelog: null });
     expect(mismatched.calls).toEqual([]);
+  });
+
+  it.each([
+    ['packages//widget', 'unsafe repository directory or traversal'],
+    ['packages/./widget', 'unsafe repository directory or traversal'],
+    ['packages/widget/', 'unsafe repository directory or traversal'],
+    ['/packages/widget', 'unsafe repository directory or traversal'],
+    [' packages/widget', 'unsafe repository directory or traversal'],
+    ['packages/widget\u007f', 'unsafe repository directory or traversal'],
+    ['packages/widget\u001f', 'unsafe repository directory or traversal'],
+    ['packages/%77idget', 'unsafe repository directory or traversal'],
+  ])('rejects directory %j before attempting to parse its invalid URL', async (directory, reason) => {
+    const repository = { url: 'not a URL', directory };
+
+    const { calls, result } = run(
+      manifest('1.0.0', { repository }),
+      manifest('1.1.0', { repository: 'https://gitlab.com/acme/widgets' }),
+      () => new Response('unexpected', { status: 500 }),
+    );
+
+    await expect(result).resolves.toEqual({ status: 'unavailable', reasons: [reason], releases: [], changelog: null });
+    expect(calls).toEqual([]);
+  });
+
+  it('normalizes both manifests in source-target order before selecting the source failure', async () => {
+    const observed: string[] = [];
+
+    const from = Object.freeze({
+      ...manifest('1.0.0'),
+      get repository() {
+        observed.push('source');
+
+        return null;
+      },
+    });
+
+    const to = Object.freeze({
+      ...manifest('1.1.0'),
+      get repository() {
+        observed.push('target');
+
+        return 'https://gitlab.com/acme/widgets';
+      },
+    });
+
+    const { calls, result } = run(from, to, () => new Response('unexpected', { status: 500 }));
+
+    await expect(result).resolves.toEqual({
+      status: 'unavailable',
+      reasons: ['missing repository metadata'],
+      releases: [],
+      changelog: null,
+    });
+    expect(observed[0]).toBe('source');
+    expect(observed.indexOf('target')).toBeGreaterThan(observed.lastIndexOf('source'));
+    expect(calls).toEqual([]);
+  });
+
+  it('admits username-only URLs, case-sensitive git suffixes and non-ASCII directory controls', async () => {
+    const repository = {
+      type: 'GiThUb',
+      url: 'https://username@WWW.GITHUB.COM/AcMe/Widgets.GIT',
+      directory: 'packages/\u0085widget',
+    };
+
+    const { calls, result } = run(
+      manifest('1.0.0', { repository }),
+      manifest('1.1.0', { repository, gitHead: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' }),
+      releaseAndChangelogResponses([release('widget@1.1.0')]),
+    );
+
+    await expect(result).resolves.toMatchObject({
+      status: 'available',
+      changelog: { path: 'packages/\u0085widget/CHANGELOG.md' },
+    });
+    expect(calls).toEqual([
+      'https://api.github.com/repos/acme/widgets.git/releases?page=1&per_page=100',
+      'https://api.github.com/repos/acme/widgets.git/contents/packages/%C2%85widget?ref=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+      'https://api.github.com/repos/acme/widgets.git/contents/packages/%C2%85widget/CHANGELOG.md?ref=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+    ]);
   });
 
   it('isolates changelog failures and reports truncated release pagination as partial evidence', async () => {

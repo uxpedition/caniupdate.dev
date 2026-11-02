@@ -1,3 +1,18 @@
+import {
+  Array,
+  Iterable,
+  Match,
+  MutableHashMap,
+  MutableHashSet,
+  Number,
+  Option,
+  Predicate,
+  Result,
+  Schema,
+  String,
+  identity,
+} from 'effect';
+
 import type {
   BriefingEvidence,
   BriefingInput,
@@ -20,42 +35,54 @@ const COVERAGE_LIMITATION =
 
 const textEncoder = new TextEncoder();
 
+// TextEncoder owns UTF-8 replacement of lone surrogates; the prefix policy stays in Effect iteration.
 const byteLength = (value: string): number => textEncoder.encode(value).byteLength;
 
 const boundedText = (value: string, maxBytes: number): string => {
   if (byteLength(value) <= maxBytes) return value;
 
   let bytes = 0;
-  let end = 0;
 
-  for (const character of value) {
+  const prefix = Iterable.takeWhile(value, (character) => {
     const size = byteLength(character);
 
-    if (bytes + size > maxBytes) break;
+    if (bytes + size > maxBytes) return false;
     bytes += size;
-    end += character.length;
-  }
 
-  return value.slice(0, end);
+    return true;
+  });
+
+  const end = Iterable.reduce(prefix, 0, (length, character) => length + character.length);
+
+  return String.takeLeft(value, end);
 };
 
-const unique = (values: readonly string[]): string[] => [...new Set(values.filter((value) => value.length > 0))];
+// These private iterables are consumed once, immediately by the bounding/materialization caller.
+const unique = (values: Iterable<string>): Iterable<string> => {
+  const seen = MutableHashSet.empty<string>();
 
-const boundedList = (values: readonly string[], itemBytes = MAX_COVERAGE_REASON_BYTES, totalBytes = 4096): string[] => {
-  const result: string[] = [];
+  return Iterable.filter(values, (value) => {
+    if (String.isEmpty(value) || MutableHashSet.has(seen, value)) return false;
+    MutableHashSet.add(seen, value);
+
+    return true;
+  });
+};
+
+const boundedList = (values: Iterable<string>, itemBytes = MAX_COVERAGE_REASON_BYTES, totalBytes = 4096): string[] => {
   let bytes = 0;
+  const items = Iterable.map(Iterable.take(values, MAX_COVERAGE_ITEMS), (value) => boundedText(value, itemBytes));
 
-  for (const value of values) {
-    if (result.length >= MAX_COVERAGE_ITEMS) break;
-    const item = boundedText(value, itemBytes);
-    const separatorBytes = result.length === 0 ? 0 : 1;
+  const prefix = Iterable.takeWhile(items, (item, position) => {
+    const size = (position === 0 ? 0 : 1) + byteLength(item);
 
-    if (bytes + separatorBytes + byteLength(item) > totalBytes) break;
-    result.push(item);
-    bytes += separatorBytes + byteLength(item);
-  }
+    if (bytes + size > totalBytes) return false;
+    bytes += size;
 
-  return result;
+    return true;
+  });
+
+  return Array.fromIterable(prefix);
 };
 
 export type BriefingEvidenceCandidate = {
@@ -98,21 +125,23 @@ type CoverageDetails = {
 
 const boundedUrl = (value: string): string => boundedText(value, MAX_COVERAGE_REASON_BYTES);
 
-const boundedReasons = (values: readonly string[]): string[] => boundedList(unique(values));
+const boundedReasons = (values: Iterable<string>): string[] => boundedList(unique(values));
 
 type CoverageAvailability = CoverageDetails['availability'];
 
 type PackageAvailability = CoverageAvailability['from'];
 
-function releaseAvailability(input: BriefingInput): CoverageAvailability['releaseNotes'] {
-  const changelog = input.releaseNotes.changelog;
+const repositoryChangelog = Match.type<PackageReleaseNotes['changelog']>().pipe(
+  Match.when(null, () => null),
+  Match.orElse((changelog) => ({ path: boundedUrl(changelog.path), ref: boundedUrl(changelog.ref) })),
+);
 
+function releaseAvailability(input: BriefingInput): CoverageAvailability['releaseNotes'] {
   return {
     status: input.releaseNotes.status,
     reasons: boundedReasons(input.releaseNotes.reasons),
     releases: input.releaseNotes.releases.length,
-    repositoryChangelog:
-      changelog === null ? null : { path: boundedUrl(changelog.path), ref: boundedUrl(changelog.ref) },
+    repositoryChangelog: repositoryChangelog(input.releaseNotes.changelog),
   };
 }
 
@@ -133,11 +162,13 @@ function comparisonAvailability(input: BriefingInput): CoverageDetails['comparis
     advisoryStatus: input.comparison.advisories.status,
     advisoryCoverage: input.comparison.advisories.coverage,
     advisoryUncertainGroups: input.comparison.advisories.uncertain.length,
-    sizeReasons: boundedReasons([
-      ...input.comparison.sizes.unpacked.reasons,
-      ...input.comparison.sizes.bundle.minified.reasons,
-      ...input.comparison.sizes.bundle.gzip.reasons,
-    ]),
+    sizeReasons: boundedReasons(
+      Iterable.flatten([
+        input.comparison.sizes.unpacked.reasons,
+        input.comparison.sizes.bundle.minified.reasons,
+        input.comparison.sizes.bundle.gzip.reasons,
+      ]),
+    ),
   };
 }
 
@@ -172,6 +203,7 @@ function coverageSource(
   omitted: readonly string[],
   truncated: readonly string[],
 ): BriefingSourceDraft {
+  // JSON.stringify is the native serialization boundary; field order and undefined omission identify the packet.
   return {
     id: 'coverage',
     kind: 'coverage',
@@ -189,10 +221,13 @@ function coverageSource(
 const numberedSources = (
   accepted: readonly BriefingEvidenceCandidate[],
   coverage: BriefingSourceDraft,
-): readonly BriefingSource[] => [
-  ...accepted.map(({ source }, position) => ({ ...source, number: position + 1 })),
-  { ...coverage, number: accepted.length + 1 },
-];
+): readonly BriefingSource[] =>
+  Array.fromIterable(
+    Iterable.append(
+      Iterable.map(accepted, ({ source }, position) => ({ ...source, number: position + 1 })),
+      { ...coverage, number: accepted.length + 1 },
+    ),
+  );
 
 function packetByteLength(input: BriefingInput, gaps: readonly string[], sources: readonly BriefingSource[]): number {
   const skeleton = JSON.stringify({
@@ -206,30 +241,48 @@ function packetByteLength(input: BriefingInput, gaps: readonly string[], sources
   return byteLength(skeleton);
 }
 
-function assertIdentityFits(input: BriefingInput): void {
-  if (input.packageName.trim() === '' || input.from.version.trim() === '' || input.to.version.trim() === '') {
-    throw new Error('Briefing identity is malformed');
+const isNonBlankIdentity = Schema.is(Schema.String.check(Schema.isPattern(/\S/)));
+
+const unwrapAdmission = Result.getOrThrowWith(identity<Error>);
+
+const candidatePriority = (left: BriefingEvidenceCandidate, right: BriefingEvidenceCandidate): -1 | 0 | 1 => {
+  const difference = Number.subtract(left.priority, right.priority);
+
+  // Native subtraction-sort treats NaN (including equal infinities) as a stable tie, not the lowest number.
+  if (Number.Equivalence(difference, NaN)) return 0;
+
+  return Number.isLessThan(difference, 0) ? -1 : Number.isGreaterThan(difference, 0) ? 1 : 0;
+};
+
+function assertIdentityFits(input: BriefingInput): Result.Result<void, Error> {
+  if (
+    !isNonBlankIdentity(input.packageName) ||
+    !isNonBlankIdentity(input.from.version) ||
+    !isNonBlankIdentity(input.to.version)
+  ) {
+    return Result.fail(new Error('Briefing identity is malformed'));
   }
 
   const minimalCoverage = coverageSource(input, [], [], []);
   const serialized = numberedSources([], minimalCoverage);
 
-  if (packetByteLength(input, [], serialized) > MAX_PACKET_BYTES) {
-    throw new Error('Briefing identity exceeds evidence packet bounds');
-  }
+  return Number.isGreaterThan(packetByteLength(input, [], serialized), MAX_PACKET_BYTES)
+    ? Result.fail(new Error('Briefing identity exceeds evidence packet bounds'))
+    : Result.succeed(undefined);
 }
 
-const packetGaps = (
-  baseGaps: readonly string[],
-  omitted: ReadonlySet<string>,
-  truncated: readonly string[],
-): string[] =>
+const packetGaps = (baseGaps: readonly string[], omitted: Iterable<string>, truncated: readonly string[]): string[] =>
   boundedList(
-    unique([
-      ...baseGaps,
-      ...[...omitted].map((id) => `Evidence source ${id} was omitted to keep the briefing packet within its bounds`),
-      ...truncated.map((id) => `Evidence source ${id} contains a partial prose excerpt`),
-    ]),
+    unique(
+      Iterable.flatten([
+        baseGaps,
+        Iterable.map(
+          omitted,
+          (id) => `Evidence source ${id} was omitted to keep the briefing packet within its bounds`,
+        ),
+        Iterable.map(truncated, (id) => `Evidence source ${id} contains a partial prose excerpt`),
+      ]),
+    ),
   );
 
 function packetFits(
@@ -240,7 +293,10 @@ function packetFits(
 ): boolean {
   const sources = numberedSources(accepted, coverage);
 
-  return sources.length <= MAX_SOURCES && packetByteLength(input, gaps, sources) <= MAX_PACKET_BYTES;
+  return (
+    Number.isLessThanOrEqualTo(sources.length, MAX_SOURCES) &&
+    Number.isLessThanOrEqualTo(packetByteLength(input, gaps, sources), MAX_PACKET_BYTES)
+  );
 }
 
 function packetResult(
@@ -248,28 +304,29 @@ function packetResult(
   candidates: readonly BriefingEvidenceCandidate[],
   accepted: readonly BriefingEvidenceCandidate[],
   baseGaps: readonly string[],
-  omitted: ReadonlySet<string>,
-): BriefingEvidence | null {
-  const truncatedIds: string[] = [];
+  omitted: MutableHashMap.MutableHashMap<string, true>,
+): Option.Option<BriefingEvidence> {
+  const truncated = Array.fromIterable(
+    unique(
+      Iterable.map(
+        Iterable.filter(candidates, (candidate) => Predicate.isTruthy(candidate.truncated)),
+        (candidate) => candidate.source.id,
+      ),
+    ),
+  );
 
-  for (const candidate of candidates) {
-    if (candidate.truncated) truncatedIds.push(candidate.source.id);
-  }
+  const gaps = packetGaps(baseGaps, MutableHashMap.keys(omitted), truncated);
+  const coverage = coverageSource(input, gaps, Array.fromIterable(MutableHashMap.keys(omitted)), truncated);
 
-  const truncated = unique(truncatedIds);
+  if (!packetFits(input, accepted, coverage, gaps)) return Option.none();
 
-  const gaps = packetGaps(baseGaps, omitted, truncated);
-  const coverage = coverageSource(input, gaps, [...omitted], truncated);
-
-  if (!packetFits(input, accepted, coverage, gaps)) return null;
-
-  return {
+  return Option.some({
     packageName: input.packageName,
     from: input.from.version,
     to: input.to.version,
     sources: numberedSources(accepted, coverage),
     gaps,
-  };
+  });
 }
 
 export function packBriefingEvidence(
@@ -277,30 +334,45 @@ export function packBriefingEvidence(
   candidates: readonly BriefingEvidenceCandidate[],
   baseGaps: readonly string[],
 ): BriefingEvidence {
-  assertIdentityFits(input);
-  const complete = packetResult(input, candidates, candidates, baseGaps, new Set<string>());
+  return unwrapAdmission(
+    Result.gen(function* () {
+      yield* assertIdentityFits(input);
+      const complete = packetResult(input, candidates, candidates, baseGaps, MutableHashMap.empty<string, true>());
 
-  if (complete !== null) return complete;
+      if (Option.isSome(complete)) return complete.value;
 
-  // Budget coverage for every omission before accepting sources. A source that cannot fit
-  // must not evict smaller facts; admitting sources in priority order avoids that cascade.
-  const omitted = new Set(candidates.map(({ source }) => source.id));
-  const accepted: BriefingEvidenceCandidate[] = [];
+      // Primitive string keys keep native Map insertion/delete/re-add order. Iterate keys directly:
+      // Effect 4.0.5 MutableHashSet iteration snapshots entries and keys into two extra arrays.
+      const omitted = Array.reduce(candidates, MutableHashMap.empty<string, true>(), (ids, { source }) =>
+        MutableHashMap.set(ids, source.id, true),
+      );
 
-  for (const candidate of candidates.toSorted((left, right) => left.priority - right.priority)) {
-    if (accepted.length + 1 >= MAX_SOURCES) break;
-    omitted.delete(candidate.source.id);
-    accepted.push(candidate);
+      // The owned array is scratch storage: push/pop avoids copying every accepted prefix.
+      const accepted: BriefingEvidenceCandidate[] = [];
 
-    if (packetResult(input, candidates, accepted, baseGaps, omitted) === null) {
-      accepted.pop();
-      omitted.add(candidate.source.id);
-    }
-  }
+      // Budget every omission before admission. Rejecting a source must not evict smaller facts.
+      Iterable.reduce(
+        Iterable.takeWhile(Array.sort(candidates, candidatePriority), () =>
+          Number.isLessThan(Number.sum(accepted.length, 1), MAX_SOURCES),
+        ),
+        accepted,
+        (selected, candidate) => {
+          MutableHashMap.remove(omitted, candidate.source.id);
+          selected.push(candidate);
 
-  const result = packetResult(input, candidates, accepted, baseGaps, omitted);
+          if (Option.isNone(packetResult(input, candidates, selected, baseGaps, omitted))) {
+            selected.pop();
+            MutableHashMap.set(omitted, candidate.source.id, true);
+          }
 
-  if (result === null) throw new Error('Briefing evidence exceeds packet bounds');
+          return selected;
+        },
+      );
 
-  return result;
+      return yield* Result.fromOption(
+        packetResult(input, candidates, accepted, baseGaps, omitted),
+        () => new Error('Briefing evidence exceeds packet bounds'),
+      );
+    }),
+  );
 }

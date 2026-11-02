@@ -1,5 +1,5 @@
 // The per-evidence-hash job object: one SQLite-backed Durable Object owns generation, D1 reconciliation, dispatch
-// recovery, and (from Task 3) socket subscribers. The Queue only wakes this object; the packet, the prompt, and the
+// recovery, and socket subscribers. The Queue only wakes this object; the packet, the prompt, and the
 // provider credential never travel through it.
 //
 // Ordering rules this file must keep:
@@ -10,55 +10,34 @@
 
 import type * as Cloudflare from '@cloudflare/workers-types';
 import { DurableObject } from 'cloudflare:workers';
-import { Schema, type Types } from 'effect';
+import { Effect, Equivalence, Predicate, String, type Cause } from 'effect';
 
-import { briefingEvidenceHash, readBriefingConfig } from '../../server/comparison/briefing/generation';
-import { isBriefingStoreFailure, readStoredBriefing, saveBriefing } from '../../server/comparison/briefing/store';
-import { BriefingEvidenceSchema } from '../../shared/comparison/briefing/briefing.defs';
-import type {
-  AvailablePackageBriefing,
-  BriefingEvidence,
-  BriefingUnavailableReason,
-  PackageBriefing,
-} from '../../shared/comparison/briefing/briefing.defs';
+import { isBriefingStoreFailure, readStoredBriefing } from '../../server/comparison/briefing/store';
+import type { BriefingEvidence } from '../../shared/comparison/briefing/briefing.defs';
 import type { BriefingJobEvent } from '../../shared/comparison/briefing/briefingJob.defs';
 import type { BriefingServiceResult } from '../../shared/comparison/briefing/briefingService.defs';
 import type { RateLimitCaller } from '../../shared/request/rateLimit.defs';
-import { runWithTelemetry } from '../../shared/telemetry/telemetry';
-import { telemetryDecimal } from '../../shared/telemetry/telemetryFields';
-import type { TraceContext } from '../../shared/telemetry/traceContext.defs';
-import { checkGenerationAllowance, decodeSubmissionCaller } from './jobAdmission';
 import { dispatchBriefingJob } from './jobDispatch';
 import {
-  availableSubmission,
-  BriefingSubmissionError,
-  JOB_KEY,
-  pendingSubmission,
-  terminalJobRecord,
-  unavailableEvent,
-} from './jobState';
-import type {
-  BriefingEnv,
-  BriefingJobMessage,
-  BriefingQueueDelivery,
-  JobRecord,
-  StoredLookup,
-  TerminalOutcome,
-} from './jobState';
+  alarmBriefingJob,
+  commitBriefingUnavailable,
+  currentBriefingEvent,
+  reconciledBriefingSnapshot,
+  runBriefingJob,
+  type BriefingLifecycleOwner,
+} from './jobLifecycle';
+import { awaitJobPromise, runJobPromise } from './jobRuntime';
+import { decodeJobRecord, JOB_KEY } from './jobState';
+import type { BriefingEnv, BriefingJobMessage, BriefingQueueDelivery, JobRecord, StoredLookup } from './jobState';
+import { submitBriefingJob, type BriefingSubmissionOwner } from './jobSubmission';
 import {
   briefingTelemetryOptions,
   emitBriefingFlowEvent,
   ensureGenerationTraceContext,
-  flowCorrelation,
-  runTracedGeneration,
-  type BriefingFlowCorrelation,
   type BriefingFlowEvent,
   type BriefingFlowFields,
-  type BriefingOutcome,
-  type BriefingSettlement,
   type BriefingTrigger,
   type GenerationTraceEvent,
-  type RunningLease,
 } from './jobTrace';
 
 // These globals belong to workerd; keep their types local instead of replacing Node's globals.
@@ -75,11 +54,6 @@ declare const WebSocketPair: typeof Cloudflare.WebSocketPair;
 
 declare const WebSocket: typeof Cloudflare.WebSocket;
 
-const decodeEvidence = Schema.decodeUnknownSync(BriefingEvidenceSchema, { errors: 'all' });
-
-/** 75-second provider deadline plus a 15-second persistence margin. Neither constant may shrink to speed a test. */
-const LEASE_MS = 90_000;
-
 /** The close a settled subscriber sees: a normal closure whose reason says the stream ended, not that it broke. */
 const SOCKET_COMPLETE = 1000;
 
@@ -92,6 +66,8 @@ const SOCKET_FAILURE_REASON = 'briefing unavailable';
 
 const TEXT_HEADERS = { 'content-type': 'text/plain; charset=utf-8' };
 
+const sameSocketState = Equivalence.strictEqual<number>();
+
 export class BriefingJob extends DurableObject<BriefingEnv> {
   /**
    * Serialises only the decision sections — accepting a submission, claiming the lease, committing a terminal state.
@@ -100,6 +76,8 @@ export class BriefingJob extends DurableObject<BriefingEnv> {
    */
   #lock: Promise<void> = Promise.resolve();
 
+  // Native scheduling seam: publish the next Promise before awaiting acquisition,
+  // and release in finally. Effect programs run inside this queue, not a new semaphore.
   async #synchronized<T>(section: () => Promise<T>): Promise<T> {
     const previous = this.#lock;
     const current = Promise.withResolvers<void>();
@@ -115,6 +93,32 @@ export class BriefingJob extends DurableObject<BriefingEnv> {
 
   #waitUntil = this.ctx.waitUntil.bind(this.ctx);
 
+  // The capability table is owner-local; all SDK property reads stay lazy at their original workflow phase.
+  readonly #submissionOwner: BriefingSubmissionOwner = {
+    objectName: () => this.ctx.id.name,
+    env: () => this.env,
+    read: () => this.#readRecord(),
+    locked: (section) => this.#synchronized(section),
+    lookupStored: (hash) => this.#lookupStored(hash),
+    ensureTraceContext: (record, event) => this.#ensureTraceContext(record, event),
+    dispatch: () => this.#dispatch('submission'),
+  };
+
+  readonly #lifecycleOwner: BriefingLifecycleOwner = {
+    env: this.#submissionOwner.env,
+    read: this.#submissionOwner.read,
+    locked: this.#submissionOwner.locked,
+    lookupStored: this.#submissionOwner.lookupStored,
+    ensureTraceContext: this.#submissionOwner.ensureTraceContext,
+    storage: () => this.ctx.storage,
+    emit: (event, fields) => this.#emit(event, fields),
+    publish: (event) => {
+      for (const socket of this.ctx.getWebSockets()) this.#sendFrame(socket, event);
+    },
+    dispatch: () => this.#dispatch('alarm'),
+    waitUntil: this.#waitUntil,
+  };
+
   /** Best-effort and never awaited: a diagnostic write must not extend the job lock or change the result. */
   #emit(event: BriefingFlowEvent, fields: BriefingFlowFields): void {
     emitBriefingFlowEvent(
@@ -123,19 +127,6 @@ export class BriefingJob extends DurableObject<BriefingEnv> {
       briefingTelemetryOptions(this.env.OTEL_EXPORTER_OTLP_ENDPOINT, this.env.OTEL_EXPORTER_OTLP_HEADERS),
       this.#waitUntil,
     );
-  }
-
-  /** A lease or reconcile decision; `record` is the state the decision was made against, when one existed. */
-  #recovery(record: JobRecord | undefined, trigger: BriefingTrigger, outcome: BriefingOutcome): void {
-    const fields: Types.Mutable<BriefingFlowFields> = {
-      ...flowCorrelation(record),
-      operation: 'reconcile',
-      trigger,
-      outcome,
-    };
-
-    if (record !== undefined) fields.revision = telemetryDecimal(record.revision);
-    this.#emit('briefing.job.recovery', fields);
   }
 
   #ensureTraceContext(record: JobRecord, event: GenerationTraceEvent) {
@@ -149,54 +140,9 @@ export class BriefingJob extends DurableObject<BriefingEnv> {
     );
   }
 
-  /** The Queue consumer's entry point: one delivery, one generation. */
-  async run(message: BriefingJobMessage): Promise<BriefingQueueDelivery> {
-    const record = await this.#readRecord();
-    const flow = flowCorrelation(record);
-
-    if (
-      record === undefined ||
-      record.hash !== message.hash ||
-      record.generationId !== message.generationId ||
-      record.state !== 'queued'
-    ) {
-      // A duplicate delivery, a stale generation, or an already-settled job: the owner commits, not this message.
-      const sameGeneration =
-        record !== undefined && record.hash === message.hash && record.generationId === message.generationId;
-
-      return { delivery: sameGeneration ? 'duplicate' : 'stale', flow, event: await this.reconciledSnapshot() };
-    }
-
-    return { delivery: 'current', flow, event: await this.#generate(record, message) };
-  }
-
-  async #generate(record: JobRecord, message: BriefingJobMessage): Promise<BriefingJobEvent> {
-    // D1 first. A hit is the authority and costs nothing; a read failure must never reach the provider.
-    const stored = await this.#lookupStored(message.hash);
-
-    if (stored.outcome === 'failed') return await this.#commitUnavailable('cache-error', 'storage-failure');
-
-    if (stored.outcome === 'found') return await this.#commitAvailable(stored.briefing, 'persisted-result');
-
-    const packet = record.packet;
-
-    if (packet === undefined) return await this.#commitUnavailable('cache-error', 'storage-failure');
-
-    const config = readBriefingConfig(this.env);
-
-    if (config.status !== 'configured') return await this.#commitUnavailable(config.status, config.status);
-
-    const lease = await this.#claimRunning(message.generationId, Date.now() + LEASE_MS);
-
-    if (lease === undefined) return await this.reconciledSnapshot();
-
-    const generated = await runWithTelemetry(
-      runTracedGeneration(packet, config.value, lease.generationContext),
-      briefingTelemetryOptions(this.env.OTEL_EXPORTER_OTLP_ENDPOINT, this.env.OTEL_EXPORTER_OTLP_HEADERS),
-      this.#waitUntil,
-    );
-
-    return await this.#commitIfCurrent(lease.fence, generated);
+  /** The Queue consumer's entry point: one delivery, one fenced generation. */
+  run(message: BriefingJobMessage): Promise<BriefingQueueDelivery> {
+    return runBriefingJob(this.#lifecycleOwner, message);
   }
 
   /**
@@ -205,12 +151,21 @@ export class BriefingJob extends DurableObject<BriefingEnv> {
    * to the runtime. Accepting through `ctx.acceptWebSocket` is what keeps the socket deliverable after this object is
    * evicted — `server.accept()` and `addEventListener` would both defeat hibernation.
    */
-  async fetch(request: Request): Promise<Response> {
-    if (request.headers.get('Upgrade')?.toLowerCase() !== 'websocket') {
+  fetch(request: Request): Promise<Response> {
+    return runJobPromise(BriefingJob.#fetchEffect.call(this, request));
+  }
+
+  static #fetchEffect = Effect.fnUntraced(function* (
+    this: BriefingJob,
+    request: Request,
+  ): Effect.fn.Return<Response, Cause.UnknownError> {
+    const upgrade = yield* Effect.sync(() => request.headers.get('Upgrade'));
+
+    if (Predicate.isNullish(upgrade) || !String.Equivalence(String.toLowerCase(upgrade), 'websocket')) {
       return new Response('Upgrade Required', { status: 426, headers: TEXT_HEADERS });
     }
 
-    if ((await this.#readRecord()) === undefined) {
+    if (Predicate.isUndefined(yield* awaitJobPromise(() => this.#readRecord()))) {
       return new Response('Not Found', { status: 404, headers: TEXT_HEADERS });
     }
 
@@ -219,20 +174,21 @@ export class BriefingJob extends DurableObject<BriefingEnv> {
     const server = pair[1];
     this.ctx.acceptWebSocket(server);
 
-    try {
-      await this.#synchronized(async () => {
-        // Reconciled, not remembered: a result D1 already holds is what the browser must see, and the lock keeps this
-        // snapshot from landing after the terminal frame another section may be committing for the same job.
+    yield* awaitJobPromise(() =>
+      this.#synchronized(async () => {
+        // Keep the snapshot and its synchronous publication inside the original native lock.
         this.#sendFrame(server, await this.#currentEvent());
-      });
-    } catch (error) {
-      // A read failure leaves nothing to send; closing is the only honest answer to a subscriber.
-      server.close(SOCKET_FAILURE, SOCKET_FAILURE_REASON);
-      throw error;
-    }
+      }),
+    ).pipe(
+      Effect.catch((failure) =>
+        Effect.sync(() => server.close(SOCKET_FAILURE, SOCKET_FAILURE_REASON)).pipe(
+          Effect.andThen(Effect.fail(failure)),
+        ),
+      ),
+    );
 
     return new Response(null, { status: 101, webSocket: client });
-  }
+  });
 
   /**
    * Frames from a subscriber are deliberately inert. A subscription reads this job and nothing else: no message may
@@ -253,340 +209,39 @@ export class BriefingJob extends DurableObject<BriefingEnv> {
    * subscriber is closed so its client stops waiting for another revision.
    */
   #sendFrame(socket: WebSocket, event: BriefingJobEvent): void {
-    if (socket.readyState !== WebSocket.READY_STATE_OPEN) return;
+    if (!sameSocketState(socket.readyState, WebSocket.READY_STATE_OPEN)) return;
+    // Native JSON and socket I/O complete synchronously before publication releases the job lock.
     socket.send(JSON.stringify(event));
 
-    if (event.status === 'available' || event.status === 'unavailable') {
+    if (String.Equivalence(event.status, 'available') || String.Equivalence(event.status, 'unavailable')) {
       socket.close(SOCKET_COMPLETE, SOCKET_COMPLETE_REASON);
     }
   }
 
   /** The private submission path. Returns the cached result, or the queued/running job's current envelope. */
-  async submit(packet: BriefingEvidence, caller: RateLimitCaller): Promise<BriefingServiceResult> {
-    const { evidence, hash } = this.#verifiedPacket(packet);
-    caller = decodeSubmissionCaller(caller);
-
-    // D1 is the authority for available results: a hit is returned even when the provider settings have gone away.
-    const stored = await this.#lookupStored(hash);
-
-    if (stored.outcome === 'failed') throw new BriefingSubmissionError('cache-error');
-
-    if (stored.outcome === 'found') return { submission: availableSubmission(evidence, stored.briefing) };
-
-    const config = readBriefingConfig(this.env);
-
-    if (config.status !== 'configured') throw new BriefingSubmissionError(config.status);
-
-    const accepted = await this.#accept(hash, evidence, caller);
-
-    if ('briefing' in accepted) return { submission: availableSubmission(evidence, accepted.briefing) };
-
-    // Only the submit that created the generation dispatches it, so a simultaneous second submit adds no message.
-    if (accepted.created) await this.#dispatch('submission');
-    const submission = pendingSubmission(accepted.record, evidence, this.env.BRIEFING_PUBLIC_URL);
-
-    return accepted.generationContext === undefined
-      ? { submission }
-      : { submission, generationContext: accepted.generationContext };
+  submit(packet: BriefingEvidence, caller: RateLimitCaller): Promise<BriefingServiceResult> {
+    return submitBriefingJob(this.#submissionOwner, packet, caller);
   }
 
-  /**
-   * Decode the packet and confirm it hashes to the object the submitter addressed. The packet is bounded evidence,
-   * and the addressed name is the hash the submitter derived, so a mismatch is refused rather than stored.
-   */
-  #verifiedPacket(packet: BriefingEvidence) {
-    let evidence: BriefingEvidence;
-
-    try {
-      evidence = decodeEvidence(packet);
-    } catch {
-      throw new BriefingSubmissionError('invalid-response');
-    }
-
-    const hash = briefingEvidenceHash(evidence);
-
-    if (this.ctx.id.name !== hash) throw new BriefingSubmissionError('invalid-response');
-
-    return { evidence, hash };
+  /** Read-only reconciliation under the same lock used by terminal publication. */
+  reconciledSnapshot(): Promise<BriefingJobEvent> {
+    return reconciledBriefingSnapshot(this.#lifecycleOwner);
   }
 
-  /**
-   * The accept decision: reuse a pending generation, or store the packet and start a new one. Serialised, so two
-   * simultaneous submits cannot both enqueue a message, and the packet is durable before the caller answers.
-   */
-  async #accept(
-    hash: string,
-    evidence: BriefingEvidence,
-    caller: RateLimitCaller,
-  ): Promise<
-    { record: JobRecord; created: boolean; generationContext?: TraceContext } | { briefing: AvailablePackageBriefing }
-  > {
-    return await this.#synchronized(async () => {
-      const current = await this.#readRecord();
-
-      if (current !== undefined && (current.state === 'queued' || current.state === 'running')) {
-        const attached = await this.#ensureTraceContext(current, 'briefing.generation.trace_context.attached');
-
-        return { ...attached, created: false };
-      }
-
-      // A generation may have settled between the outer D1 read and acquiring this lock.
-      const stored = await this.#lookupStored(hash);
-
-      if (stored.outcome === 'failed') throw new BriefingSubmissionError('cache-error');
-
-      if (stored.outcome === 'found') return { briefing: stored.briefing };
-
-      // Keep this await inside the acceptance lock, after pending reuse: concurrent same-hash callers spend
-      // one allowance, and a denied explicit retry leaves generation/revision/dispatch state untouched.
-      await checkGenerationAllowance(this.env.BRIEFING_GENERATION_LIMITER, caller);
-
-      // Only a submission creates or advances a generation: a failed generation stays terminal until this runs.
-      const created: JobRecord = {
-        hash,
-        generationId: (current?.generationId ?? 0) + 1,
-        revision: (current?.revision ?? 0) + 1,
-        state: 'queued',
-        dispatchAttempts: 0,
-        packet: evidence,
-      };
-
-      const accepted = await this.#ensureTraceContext(created, 'briefing.generation.accepted');
-
-      return { ...accepted, created: true };
-    });
+  #currentEvent(): Promise<BriefingJobEvent> {
+    return currentBriefingEvent(this.#lifecycleOwner);
   }
 
-  /** The read-only projection of this job for reconnect and recovery, reconciled against D1. */
-  async reconciledSnapshot(): Promise<BriefingJobEvent> {
-    return await this.#synchronized(async () => await this.#currentEvent());
-  }
-
-  /**
-   * The unlocked body of `reconciledSnapshot`, for callers that already hold the job lock — including a socket
-   * upgrade, whose snapshot must not overtake a terminal frame being committed for the same job.
-   */
-  async #currentEvent(): Promise<BriefingJobEvent> {
-    const record = await this.#readRecord();
-
-    if (record === undefined) throw new Error('No briefing job for this evidence hash');
-
-    if (record.state === 'queued' || record.state === 'running') {
-      return { status: record.state, revision: record.revision };
-    }
-
-    if (record.state === 'unavailable') return unavailableEvent(record);
-
-    // Available: the D1 row is the result, so a transient read failure must not destroy the job's state.
-    const stored = await this.#lookupStored(record.hash);
-
-    if (stored.outcome === 'failed') throw new Error('Briefing store is unavailable');
-
-    if (stored.outcome === 'missing') {
-      // Under the lock already, so the terminal path is entered directly rather than through `#commitTerminal`.
-      return await this.#commitTerminalLocked({ state: 'unavailable', reason: 'cache-error' }, 'storage-failure');
-    }
-
-    return { status: 'available', revision: record.revision, briefing: stored.briefing };
-  }
-
-  /** The dispatch-recovery alarm: redeliver a queued job, or settle a generation whose lease ran out. */
-  async alarm(): Promise<void> {
-    const record = await this.#readRecord();
-
-    if (record === undefined || record.state === 'available' || record.state === 'unavailable') return;
-
-    if (record.state === 'queued') {
-      await this.#dispatch('alarm');
-
-      return;
-    }
-
-    await this.#settleExpiredLease(record);
-  }
-
-  /**
-   * A running generation whose lease ran out was never completed: reconcile D1 first, because a crash after the row
-   * was written is a finished job. No branch buys a second paid call, and the three lookup outcomes keep three
-   * different meanings: a stored result is a finished job, a missing row means the generation was lost with nothing
-   * durable, and a read failure is a storage outage — never reported as a timeout.
-   */
-  async #settleExpiredLease(record: JobRecord): Promise<void> {
-    const expiresAt = record.leaseUntil ?? 0;
-
-    if (Date.now() < expiresAt) {
-      // Another owner may still be generating; the lease, not this alarm, decides when it is dead.
-      await this.ctx.storage.setAlarm(expiresAt);
-      this.#recovery(record, 'alarm', 'running');
-
-      return;
-    }
-
-    const stored = await this.#lookupStored(record.hash);
-
-    switch (stored.outcome) {
-      case 'found':
-        await this.#commitAvailable(stored.briefing, 'persisted-result');
-        this.#recovery(record, 'alarm', 'hit');
-
-        return;
-      case 'missing':
-        await this.#commitUnavailable('timeout', 'lease-expired');
-        this.#recovery(record, 'alarm', 'miss');
-
-        return;
-      case 'failed':
-        await this.#commitUnavailable('cache-error', 'storage-failure');
-        this.#recovery(record, 'alarm', 'failure');
-
-        return;
-    }
-  }
-
-  async #commitAvailable(value: AvailablePackageBriefing, settlement: BriefingSettlement): Promise<BriefingJobEvent> {
-    return await this.#commitTerminal({ state: 'available', briefing: value }, settlement);
-  }
-
-  async #commitUnavailable(
-    reason: BriefingUnavailableReason,
-    settlement: BriefingSettlement,
-  ): Promise<BriefingJobEvent> {
-    return await this.#commitTerminal({ state: 'unavailable', reason }, settlement);
-  }
-
-  /**
-   * Claim the running lease and resolve any legacy missing context under the same lock. A stale generation returns
-   * undefined; a claimed one also carries the durable parent for its generation span.
-   */
-  async #claimRunning(generationId: number, expiresAt: number): Promise<RunningLease | undefined> {
-    return await this.#synchronized(async () => {
-      const record = await this.#readRecord();
-
-      if (record === undefined || record.state !== 'queued' || record.generationId !== generationId) {
-        this.#recovery(record, 'queue', 'ignored');
-
-        return undefined;
-      }
-
-      const traced = await this.#ensureTraceContext(record, 'briefing.generation.trace_context.attached');
-      const fence = (traced.record.fence ?? 0) + 1;
-      await this.ctx.storage.put(JOB_KEY, {
-        ...traced.record,
-        state: 'running',
-        fence,
-        leaseUntil: expiresAt,
-        revision: traced.record.revision + 1,
-      });
-      // The lease alarm is set while claiming, so a crash mid-generation is always reconciled.
-      await this.ctx.storage.setAlarm(expiresAt);
-
-      return traced.generationContext === undefined
-        ? { fence }
-        : { fence, generationContext: traced.generationContext };
-    });
-  }
-
-  /** Commit a generated result only while this owner still holds the lease; a stale owner just reports the job. */
-  async #commitIfCurrent(lease: number, result: PackageBriefing): Promise<BriefingJobEvent> {
-    const record = await this.#readRecord();
-
-    if (record === undefined || record.state !== 'running' || record.fence !== lease) {
-      this.#recovery(record, 'execution', 'ignored');
-
-      return await this.reconciledSnapshot();
-    }
-
-    if (result.status === 'unavailable') {
-      const providerFailed = result.reason === 'provider-error' || result.reason === 'invalid-response';
-
-      return await this.#commitUnavailable(result.reason, providerFailed ? 'provider-failure' : 'generation');
-    }
-
-    // The row is written and read back before any terminal event is committed: a refused write is never success.
-    let stored: AvailablePackageBriefing;
-
-    try {
-      stored = await saveBriefing(this.env.BRIEFINGS_DB, record.hash, result);
-    } catch (cause) {
-      if (!isBriefingStoreFailure(cause)) throw cause;
-
-      return await this.#commitUnavailable('cache-error', 'storage-failure');
-    }
-
-    return await this.#commitAvailable(stored, 'generation');
-  }
-
-  /** The single terminal path, entered under the job lock. */
-  async #commitTerminal(outcome: TerminalOutcome, settlement: BriefingSettlement): Promise<BriefingJobEvent> {
-    return await this.#synchronized(async () => await this.#commitTerminalLocked(outcome, settlement));
-  }
-
-  /**
-   * First writer wins, the packet is dropped, the recovery alarm is cleared, and every subscriber is sent this
-   * terminal frame and closed. Called with the job lock held, so no subscriber's own snapshot can land after it.
-   * The settled record is emitted only after the terminal put is durable; a repeated read of a settled job emits nothing.
-   */
-  async #commitTerminalLocked(outcome: TerminalOutcome, settlement: BriefingSettlement): Promise<BriefingJobEvent> {
-    const record = await this.#readRecord();
-
-    if (record === undefined) throw new Error(`No briefing job to settle as ${outcome.state}`);
-
-    if (record.state === 'available' || record.state === 'unavailable') return await this.#terminalEvent(record);
-
-    // Captured before the put: the terminal record drops the pending packet and the generation link.
-    const flow = flowCorrelation(record);
-    const settled = terminalJobRecord(record, outcome);
-
-    await this.#putSettled(flow, record, settled);
-
-    const fields: Types.Mutable<BriefingFlowFields> = {
-      ...flow,
-      operation: 'generation',
-      outcome: outcome.state,
-      settlement,
-      revision: telemetryDecimal(settled.revision),
-    };
-
-    if (outcome.state === 'unavailable') fields.reason = outcome.reason;
-    this.#emit('briefing.job.settled', fields);
-
-    await this.ctx.storage.deleteAlarm();
-
-    const event: BriefingJobEvent =
-      outcome.state === 'available'
-        ? { status: 'available', revision: settled.revision, briefing: outcome.briefing }
-        : unavailableEvent(settled);
-
-    for (const socket of this.ctx.getWebSockets()) this.#sendFrame(socket, event);
-
-    return event;
-  }
-
-  /**
-   * The terminal put is the settlement. A refused write settled nothing: it is classified from the pending record's
-   * flow, then the original error is surfaced unchanged.
-   */
-  async #putSettled(flow: BriefingFlowCorrelation, pending: JobRecord, settled: JobRecord): Promise<void> {
-    try {
-      await this.ctx.storage.put(JOB_KEY, settled);
-    } catch (cause) {
-      this.#emit('briefing.job.recovery', {
-        ...flow,
-        operation: 'write',
-        outcome: 'failure',
-        reason: 'storage-write',
-        settlement: 'storage-failure',
-        revision: telemetryDecimal(pending.revision),
-      });
-
-      throw cause;
-    }
+  alarm(): Promise<void> {
+    return alarmBriefingJob(this.#lifecycleOwner);
   }
 
   /**
    * Record one dispatch attempt and arm the recovery alarm before the message is sent, so a Queue outage is retried
    * by the alarm rather than leaving the job queued forever. Terminal after `MAX_DISPATCH_ATTEMPTS`.
    */
+  // Native forwarding seam for run/alarm callers: the helper owns the Effect
+  // workflow; SDK binding reads and the existing Promise completion stay here.
   async #dispatch(trigger: BriefingTrigger): Promise<void> {
     await dispatchBriefingJob(
       {
@@ -594,7 +249,7 @@ export class BriefingJob extends DurableObject<BriefingEnv> {
         queue: this.env.BRIEFING_QUEUE,
         read: () => this.#readRecord(),
         locked: (section) => this.#synchronized(section),
-        settle: () => this.#commitUnavailable('provider-error', 'dispatch-exhausted'),
+        settle: () => commitBriefingUnavailable(this.#lifecycleOwner, 'provider-error', 'dispatch-exhausted'),
         emit: (fields) => this.#emit('briefing.dispatch.decision', fields),
       },
       trigger,
@@ -602,27 +257,25 @@ export class BriefingJob extends DurableObject<BriefingEnv> {
   }
 
   async #readRecord(): Promise<JobRecord | undefined> {
-    return await this.ctx.storage.get<JobRecord>(JOB_KEY);
+    // Keep the native storage await outside decoding: platform rejections retain their identity and Promise phase.
+    return decodeJobRecord(await this.ctx.storage.get<unknown>(JOB_KEY));
   }
 
-  async #lookupStored(hash: string): Promise<StoredLookup> {
-    try {
-      const briefing = await readStoredBriefing(this.env.BRIEFINGS_DB, hash);
-
-      return briefing === undefined ? { outcome: 'missing' } : { outcome: 'found', briefing };
-    } catch (cause) {
-      if (!isBriefingStoreFailure(cause)) throw cause;
-
-      return { outcome: 'failed' };
-    }
+  #lookupStored(hash: string): Promise<StoredLookup> {
+    return runJobPromise(BriefingJob.#lookupStoredEffect.call(this, hash));
   }
 
-  async #terminalEvent(record: JobRecord): Promise<BriefingJobEvent> {
-    if (record.state === 'unavailable') return unavailableEvent(record);
-    const stored = await this.#lookupStored(record.hash);
-
-    if (stored.outcome !== 'found') throw new Error('The stored briefing for this job disappeared');
-
-    return { status: 'available', revision: record.revision, briefing: stored.briefing };
-  }
+  static #lookupStoredEffect = Effect.fnUntraced(function* (
+    this: BriefingJob,
+    hash: string,
+  ): Effect.fn.Return<StoredLookup, Cause.UnknownError> {
+    return yield* awaitJobPromise(() => readStoredBriefing(this.env.BRIEFINGS_DB, hash)).pipe(
+      Effect.map((briefing): StoredLookup =>
+        briefing === undefined ? { outcome: 'missing' } : { outcome: 'found', briefing },
+      ),
+      Effect.catch((cause) =>
+        isBriefingStoreFailure(cause.cause) ? Effect.succeed<StoredLookup>({ outcome: 'failed' }) : Effect.fail(cause),
+      ),
+    );
+  });
 }

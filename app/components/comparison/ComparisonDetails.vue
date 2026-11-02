@@ -1,8 +1,18 @@
+<script lang="ts">
+// DOM lookup, receiver-bound methods and layout scrolling have no Effect data equivalent.
+const scrollToCitation = (id: string) => {
+  const target = document.getElementById(id);
+  target?.closest('details')?.setAttribute('open', '');
+  target?.scrollIntoView({ block: 'center' });
+};
+</script>
+
 <script setup lang="ts">
 import { ChevronDown, LoaderCircle, Minus, Plus } from '@lucide/vue';
-import { Array as EffectArray } from 'effect';
-import { computed, nextTick, ref } from 'vue';
+import { Array as Arr, HashSet, Number as Num, Option, Predicate, String as Str } from 'effect';
+import { computed, nextTick, ref, shallowRef } from 'vue';
 
+import type { PackageDeclarationsResponse } from '#shared/comparison/comparison.defs';
 import type { TraceContext } from '#shared/telemetry/traceContext.defs';
 import AdvisoryChanges from '~/components/comparison/AdvisoryChanges.vue';
 import AdvisoryTable from '~/components/comparison/AdvisoryTable.vue';
@@ -11,15 +21,31 @@ import ComparisonFactSources from '~/components/comparison/ComparisonFactSources
 import DependencyChanges from '~/components/comparison/DependencyChanges.vue';
 import DependencyTable from '~/components/comparison/DependencyTable.vue';
 import EvidencePanel from '~/components/comparison/EvidencePanel.vue';
-import { matchingInstallMeasurements } from '~/components/comparison/installScripts';
 import InstallScripts from '~/components/comparison/InstallScripts.vue';
 import { buildPackageSurface } from '~/components/comparison/packageSurface';
 import PackageSurface from '~/components/comparison/PackageSurface.vue';
 import RowHelp from '~/components/comparison/RowHelp.vue';
 import LoadingMessage from '~/components/element/LoadingMessage.vue';
 import { useComparisonPage } from '~/composables/useComparisonPage';
-import { buildComparisonSummaries, sizeChange } from '~/pages/[packageName]/comparisonSummary';
-import { buildComparisonRows, MEASURING_VALUE } from '~/pages/[packageName]/comparisonView';
+import { sizeChange } from '~/pages/[packageName]/comparisonSummary';
+import { MEASURING_VALUE } from '~/pages/[packageName]/comparisonView';
+
+import {
+  changedDetailCount,
+  citationFragment,
+  dependencyChangeCount,
+  descriptionValue,
+  detailBriefingState,
+  detailGroups,
+  detailOverview,
+  detailRows,
+  expandCitationRow,
+  isEvidenceCitation,
+  preventPendingBriefingToggle,
+  securityOverview,
+  toggleDetailRow,
+  type SummaryRow,
+} from './comparisonDetailPresentation';
 
 const props = defineProps<{ pageTraceContext?: TraceContext | undefined }>();
 
@@ -44,115 +70,77 @@ const {
   sources,
 } = await useComparisonPage(props.pageTraceContext);
 
-const expanded = ref(new Set<string>());
+const expanded = shallowRef(HashSet.empty<string>());
 
 const showBrief = ref(false);
 
 const showSources = ref(false);
 
 // Render here so the description arrives in the same SSR branch as the declaration rows, before hydration.
-const description = computed(() => declarations.value?.to.description ?? declarations.value?.from.description);
+const description = computed(() => descriptionValue(declarations.value));
 
-const rows = computed(() =>
-  declarations.value
-    ? buildComparisonSummaries(
-        {
-          declarations: declarations.value,
-          measurements: measurements.value,
-          measurementsUnavailable: isMeasurementsUnavailable.value,
-        },
-        buildComparisonRows(declarations.value, measurements.value, isMeasurementsUnavailable.value),
-      )
-    : [],
-);
+// These projectors close over this instance's refs once. Vue tracks their synchronous reads.
+const rowsForDeclarations = (value: PackageDeclarationsResponse) =>
+  detailRows(value, measurements.value, isMeasurementsUnavailable.value);
 
-const surface = computed(() =>
-  declarations.value
-    ? buildPackageSurface(declarations.value.from, declarations.value.to, measurements.value)
-    : undefined,
-);
+const rowOptions = { onNone: Arr.empty<SummaryRow>, onSome: rowsForDeclarations };
 
-const overviewRows = computed(() => ({
-  dependencies: rows.value.find(({ row }) => row.sourceId === 'comparison.dependencies'),
-  gzip: rows.value.find(({ row }) => row.sourceId === 'comparison.sizes-gzip'),
-  advisories: rows.value.find(({ row }) => row.sourceId === 'comparison.advisories'),
-}));
+const surfaceForDeclarations = (value: PackageDeclarationsResponse) =>
+  buildPackageSurface(value.from, value.to, measurements.value);
 
-const groups = computed(() => [
-  { title: 'Dependencies & runtime', rows: rows.value.slice(0, 3) },
-  { title: 'Package surface', rows: rows.value.slice(6, 8) },
-  { title: 'Size & provenance', rows: rows.value.slice(8) },
-]);
+const surfaceValue = Option.map(surfaceForDeclarations);
 
-const changedCount = computed(() => {
-  const checked = declarations.value ? matchingInstallMeasurements(declarations.value, measurements.value) : undefined;
-  const installChanged = (checked?.comparison.installImplementation.changedFiles.length ?? 0) > 0;
+const rows = computed(() => Option.match(Option.fromUndefinedOr(declarations.value), rowOptions));
 
-  return EffectArray.countBy(
-    rows.value,
-    ({ row, changed }) => changed || (row.sourceId === 'comparison.installScripts' && installChanged),
-  );
-});
+const surface = computed(() => Option.getOrUndefined(surfaceValue(Option.fromUndefinedOr(declarations.value))));
 
-const dependencyCount = computed(() => declarations.value?.comparison.dependencies.length ?? 0);
+const readers = {
+  declarations: () => declarations.value,
+  measurements: () => measurements.value,
+  rows: () => rows.value,
+  unavailable: () => isMeasurementsUnavailable.value,
+  declarationsError: () => isDeclarationsError.value,
+  hasError: () => Predicate.isTruthy(briefingError.value),
+  briefing: () => briefing.value,
+};
 
-const security = computed(() => {
-  const measured = measurements.value;
+const overviewRows = computed(() => detailOverview(rows.value));
 
-  if (!measured) return { value: isMeasurementsUnavailable.value ? 'Unavailable' : 'Checking…', detail: '' };
-  const { status, count } = measured.to.vulnerabilities;
+const groups = computed(() => detailGroups(rows.value));
 
-  if (status !== 'available' || count === null)
-    return { value: 'Incomplete coverage', detail: 'No safety conclusion can be drawn.' };
+const changedCount = computed(() => changedDetailCount(readers));
 
-  return {
-    value: `${count} matched ${count === 1 ? 'advisory' : 'advisories'}`,
-    detail: `For ${measured.to.version} · not a guarantee of safety`,
-  };
-});
+const dependencyCount = computed(() => dependencyChangeCount(declarations.value));
 
-const briefingState = computed(() => {
-  if (isDeclarationsError.value) return 'Waiting for package facts';
+const security = computed(() => securityOverview(readers));
 
-  if (briefingError.value || briefing.value?.status === 'unavailable') return 'Unavailable · facts are unaffected';
+const briefingState = computed(() => detailBriefingState(readers));
 
-  if (briefing.value?.status === 'available') return `${briefing.value.bullets.length} evidence-linked notes`;
-
-  return 'Preparing evidence-linked notes…';
-});
+const isExpanded = (id: string) => HashSet.has(expanded.value, id);
 
 const toggleRow = (id: string) => {
-  if (expanded.value.has(id)) expanded.value.delete(id);
-  else expanded.value.add(id);
+  expanded.value = toggleDetailRow(expanded.value, id);
 };
 
 const preventBriefingToggle = (event: MouseEvent) => {
-  if (isBriefingPending.value) event.preventDefault();
-};
-
-const surfaceDetailAnchors = ['comparison-exports', 'comparison-module-format', 'comparison-types'];
-
-const scrollToCitation = (id: string) => {
-  const target = document.getElementById(id);
-  target?.closest('details')?.setAttribute('open', '');
-  target?.scrollIntoView({ block: 'center' });
+  preventPendingBriefingToggle(isBriefingPending.value, event);
 };
 
 const revealCitation = async (event: MouseEvent) => {
+  // EventTarget/Element checks and href reads stay native, before any Vue state update or flush.
   const target = event.target;
 
   if (!(target instanceof Element)) return;
-  const href = target.closest('a')?.getAttribute('href');
 
-  if (!href?.startsWith('#')) return;
-  const id = href.slice(1);
-  const row = rows.value.find((item) => item.anchor === id);
+  const id = citationFragment(target.closest('a')?.getAttribute('href'));
 
-  if (row?.expandable) expanded.value.add(row.anchor);
+  if (Predicate.isUndefined(id)) return;
 
-  if (surfaceDetailAnchors.includes(id)) expanded.value.add('comparison-exports');
+  expanded.value = expandCitationRow(expanded.value, rows.value, id);
 
-  if (id.startsWith('evidence-')) showSources.value = true;
+  if (isEvidenceCitation(id)) showSources.value = true;
+
+  // Vue must register this exact nextTick after the synchronous disclosure writes; no extra async runner.
   await nextTick();
   scrollToCitation(id);
 };
@@ -200,7 +188,11 @@ const revealCitation = async (event: MouseEvent) => {
             <span class="text-xs leading-normal text-muted-foreground">Dependencies</span>
             <strong
               class="text-[19px] leading-[1.4] font-[550] tracking-[-0.03em] tabular-nums max-[700px]:text-base group-hover:underline group-hover:underline-offset-4"
-              >{{ dependencyCount === 0 ? 'No declaration changes' : `${dependencyCount} declaration changes` }}</strong
+              >{{
+                Num.Equivalence(dependencyCount, 0)
+                  ? 'No declaration changes'
+                  : `${dependencyCount} declaration changes`
+              }}</strong
             >
             <span class="text-[11px] leading-[1.6] text-muted-foreground max-[700px]:col-start-2"
               >Runtime and optional dependencies</span
@@ -218,9 +210,9 @@ const revealCitation = async (event: MouseEvent) => {
               class="text-[19px] leading-[1.4] font-[550] tracking-[-0.03em] tabular-nums max-[700px]:text-base group-hover:underline group-hover:underline-offset-4"
               :class="{
                 'text-change':
-                  measurements !== undefined &&
-                  measurements.comparison.sizes.bundle.gzip.delta !== null &&
-                  measurements.comparison.sizes.bundle.gzip.delta !== 0,
+                  Predicate.isNotUndefined(measurements) &&
+                  !Predicate.isNull(measurements.comparison.sizes.bundle.gzip.delta) &&
+                  !Num.Equivalence(measurements.comparison.sizes.bundle.gzip.delta, 0),
               }"
               ><LoadingMessage
                 v-if="isMeasurementsPending"
@@ -228,7 +220,9 @@ const revealCitation = async (event: MouseEvent) => {
                 class="inline-flex text-[19px] text-foreground"
                 loading-text="Measuring…"
               /><template v-else>{{
-                measurements === undefined ? 'Unavailable' : sizeChange(measurements.comparison.sizes.bundle.gzip)
+                Predicate.isUndefined(measurements)
+                  ? 'Unavailable'
+                  : sizeChange(measurements.comparison.sizes.bundle.gzip)
               }}</template></strong
             >
             <span class="text-[11px] leading-[1.6] text-muted-foreground max-[700px]:col-start-2"
@@ -248,7 +242,7 @@ const revealCitation = async (event: MouseEvent) => {
             <span class="text-xs leading-normal text-muted-foreground">Security</span>
             <strong
               class="text-[19px] leading-[1.4] font-[550] tracking-[-0.03em] tabular-nums max-[700px]:text-base group-hover:underline group-hover:underline-offset-4"
-              :class="{ 'text-destructive': (measurements?.to.vulnerabilities.count ?? 0) > 0 }"
+              :class="{ 'text-destructive': Num.isGreaterThan(measurements?.to.vulnerabilities.count ?? 0, 0) }"
               ><LoadingMessage
                 v-if="isMeasurementsPending && !isMeasurementsUnavailable"
                 as="span"
@@ -397,18 +391,18 @@ const revealCitation = async (event: MouseEvent) => {
                 </th>
               </tr>
               <PackageSurface
-                v-if="group.title === 'Package surface' && surface"
+                v-if="Str.Equivalence(group.title, 'Package surface') && surface"
                 :surface="surface"
-                :open="expanded.has('comparison-exports')"
+                :open="isExpanded('comparison-exports')"
                 @toggle="toggleRow('comparison-exports')"
               />
               <template v-for="item in group.rows" :key="item.anchor">
                 <InstallScripts
-                  v-if="item.row.sourceId === 'comparison.installScripts'"
+                  v-if="Str.Equivalence(item.row.sourceId, 'comparison.installScripts')"
                   :declarations="declarations"
                   :measurements="measurements"
                   :unavailable="isMeasurementsUnavailable"
-                  :open="expanded.has(item.anchor)"
+                  :open="isExpanded(item.anchor)"
                   @toggle="toggleRow(item.anchor)"
                 />
                 <template v-else>
@@ -421,7 +415,7 @@ const revealCitation = async (event: MouseEvent) => {
                         <button
                           v-if="item.expandable"
                           type="button"
-                          :aria-expanded="expanded.has(item.anchor)"
+                          :aria-expanded="isExpanded(item.anchor)"
                           :aria-controls="`details-${item.anchor}`"
                           class="inline-flex cursor-pointer items-baseline gap-2 text-left [font:inherit] text-inherit focus-visible:outline-2 focus-visible:outline-offset-[5px] focus-visible:outline-ring max-[700px]:underline max-[700px]:decoration-border max-[700px]:underline-offset-4"
                           @click="toggleRow(item.anchor)"
@@ -430,7 +424,7 @@ const revealCitation = async (event: MouseEvent) => {
                           }}<span
                             aria-hidden="true"
                             class="inline-flex shrink-0 self-center text-muted-foreground transition-transform duration-150 motion-reduce:transition-none max-[700px]:hidden"
-                            :class="{ 'rotate-180': expanded.has(item.anchor) }"
+                            :class="{ 'rotate-180': isExpanded(item.anchor) }"
                           >
                             <ChevronDown :size="14" />
                           </span>
@@ -443,7 +437,7 @@ const revealCitation = async (event: MouseEvent) => {
                       class="border-b border-b-border/55 px-4 py-[15px] align-top text-muted-foreground wrap-anywhere max-[700px]:px-2 max-[700px]:py-3.5"
                     >
                       <LoadingMessage
-                        v-if="item.from === MEASURING_VALUE"
+                        v-if="Str.Equivalence(item.from, MEASURING_VALUE)"
                         as="span"
                         class="inline-flex"
                         loading-text="Measuring…"
@@ -460,7 +454,7 @@ const revealCitation = async (event: MouseEvent) => {
                     >
                       <span class="font-medium" :class="{ 'text-change': item.changed }"
                         ><LoadingMessage
-                          v-if="item.from === MEASURING_VALUE"
+                          v-if="Str.Equivalence(item.from, MEASURING_VALUE)"
                           as="span"
                           class="inline-flex text-foreground"
                           loading-text="Measuring…"
@@ -476,45 +470,50 @@ const revealCitation = async (event: MouseEvent) => {
                       >
                     </td>
                   </tr>
-                  <tr v-if="item.expandable" v-show="expanded.has(item.anchor)" :id="`details-${item.anchor}`">
+                  <tr v-if="item.expandable" v-show="isExpanded(item.anchor)" :id="`details-${item.anchor}`">
                     <td
                       colspan="3"
                       :class="
-                        item.row.sourceId === 'comparison.dependencies' ||
-                        item.row.sourceId === 'comparison.peers' ||
-                        item.row.sourceId === 'comparison.advisories'
+                        Str.Equivalence(item.row.sourceId, 'comparison.dependencies') ||
+                        Str.Equivalence(item.row.sourceId, 'comparison.peers') ||
+                        Str.Equivalence(item.row.sourceId, 'comparison.advisories')
                           ? 'p-0'
                           : 'rounded-[6px] bg-muted p-4.5'
                       "
                     >
                       <DependencyChanges
                         v-if="
-                          item.row.sourceId === 'comparison.dependencies' || item.row.sourceId === 'comparison.peers'
+                          Str.Equivalence(item.row.sourceId, 'comparison.dependencies') ||
+                          Str.Equivalence(item.row.sourceId, 'comparison.peers')
                         "
                         :changes="
-                          item.row.sourceId === 'comparison.peers'
+                          Str.Equivalence(item.row.sourceId, 'comparison.peers')
                             ? declarations.comparison.peers
                             : declarations.comparison.dependencies
                         "
                       />
                       <AdvisoryChanges
-                        v-if="item.row.sourceId === 'comparison.advisories' && measurements"
+                        v-if="Str.Equivalence(item.row.sourceId, 'comparison.advisories') && measurements"
                         :comparison="measurements.comparison.advisories"
                       />
                       <div
                         v-if="
-                          item.row.sourceId === 'comparison.dependencies' || item.row.sourceId === 'comparison.peers'
+                          Str.Equivalence(item.row.sourceId, 'comparison.dependencies') ||
+                          Str.Equivalence(item.row.sourceId, 'comparison.peers')
                         "
                         class="grid grid-cols-2 items-start gap-5 max-[700px]:grid-cols-1"
                       >
                         <DependencyTable
                           :version="declarations.from"
-                          :peers="item.row.sourceId === 'comparison.peers'"
+                          :peers="Str.Equivalence(item.row.sourceId, 'comparison.peers')"
                         />
-                        <DependencyTable :version="declarations.to" :peers="item.row.sourceId === 'comparison.peers'" />
+                        <DependencyTable
+                          :version="declarations.to"
+                          :peers="Str.Equivalence(item.row.sourceId, 'comparison.peers')"
+                        />
                       </div>
                       <div
-                        v-else-if="item.row.sourceId === 'comparison.advisories' && measurements"
+                        v-else-if="Str.Equivalence(item.row.sourceId, 'comparison.advisories') && measurements"
                         class="grid grid-cols-2 items-start gap-5 max-[700px]:grid-cols-1"
                       >
                         <AdvisoryTable
@@ -547,9 +546,9 @@ const revealCitation = async (event: MouseEvent) => {
                       <p
                         v-if="
                           item.row.detail &&
-                          item.row.sourceId !== 'comparison.dependencies' &&
-                          item.row.sourceId !== 'comparison.peers' &&
-                          item.row.sourceId !== 'comparison.advisories'
+                          !Str.Equivalence(item.row.sourceId, 'comparison.dependencies') &&
+                          !Str.Equivalence(item.row.sourceId, 'comparison.peers') &&
+                          !Str.Equivalence(item.row.sourceId, 'comparison.advisories')
                         "
                         class="mt-4 text-xs leading-[1.7] text-muted-foreground"
                       >

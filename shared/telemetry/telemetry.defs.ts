@@ -1,4 +1,4 @@
-import { flow, Result, Schema } from 'effect';
+import { Array as Arr, flow, Match, MutableHashSet, Number as Num, Result, Schema } from 'effect';
 
 import {
   MAX_DROPPED_COUNT,
@@ -62,6 +62,11 @@ const decodeSanitizedTraceData = Schema.decodeUnknownSync(SanitizedTraceDataSche
   onExcessProperty: 'error',
 });
 
+const decodeTelemetryResource = Schema.decodeUnknownSync(TelemetryResourceSchema, {
+  errors: 'all',
+  onExcessProperty: 'error',
+});
+
 const decodeSafeLogMessage = Schema.decodeUnknownResult(Schema.Struct({ stringValue: TelemetryLogMessageSchema }), {
   errors: 'all',
   onExcessProperty: 'ignore',
@@ -116,14 +121,14 @@ const sanitizeAttribute = (attribute: OtlpAttribute): TelemetryAttribute | undef
 
 const sanitizeAttributes = (attributes: ReadonlyArray<OtlpAttribute>): ReadonlyArray<TelemetryAttribute> => {
   const sanitized: Array<TelemetryAttribute> = [];
-  const seen = new Set<string>();
+  const seen = MutableHashSet.empty<string>();
 
   for (const attribute of attributes) {
-    if (seen.has(attribute.key)) continue;
+    if (MutableHashSet.has(seen, attribute.key)) continue;
     const value = sanitizeAttribute(attribute);
 
     if (value === undefined) continue;
-    seen.add(attribute.key);
+    MutableHashSet.add(seen, attribute.key);
     sanitized.push(value);
   }
 
@@ -131,7 +136,7 @@ const sanitizeAttributes = (attributes: ReadonlyArray<OtlpAttribute>): ReadonlyA
 };
 
 const countAfterRedaction = (original: number | undefined, inputCount: number, outputCount: number): number =>
-  Math.min(MAX_DROPPED_COUNT, (original ?? 0) + inputCount - outputCount);
+  Num.min(MAX_DROPPED_COUNT, Num.subtract(Num.sum(original ?? 0, inputCount), outputCount));
 
 const sanitizeResourceAttribute = (attribute: OtlpAttribute): TelemetryResourceAttribute | undefined => {
   switch (attribute.key) {
@@ -160,14 +165,14 @@ const sanitizeResourceAttribute = (attribute: OtlpAttribute): TelemetryResourceA
 
 const sanitizeResource = (resource: OtlpResource): TelemetryResource => {
   const attributes: Array<TelemetryResourceAttribute> = [];
-  const seen = new Set<string>();
+  const seen = MutableHashSet.empty<string>();
 
   for (const attribute of resource.attributes) {
-    if (seen.has(attribute.key)) continue;
+    if (MutableHashSet.has(seen, attribute.key)) continue;
     const sanitized = sanitizeResourceAttribute(attribute);
 
     if (sanitized === undefined) continue;
-    seen.add(attribute.key);
+    MutableHashSet.add(seen, attribute.key);
     attributes.push(sanitized);
   }
 
@@ -180,7 +185,7 @@ const sanitizeResource = (resource: OtlpResource): TelemetryResource => {
     ),
   };
 
-  return Schema.decodeUnknownSync(TelemetryResourceSchema, { errors: 'all', onExcessProperty: 'error' })(resourceData);
+  return decodeTelemetryResource(resourceData);
 };
 
 const sanitizeLogRecord = (record: OtlpLogRecord): MutableSanitizedLogRecord | undefined => {
@@ -212,32 +217,48 @@ const sanitizeLogRecord = (record: OtlpLogRecord): MutableSanitizedLogRecord | u
   return safeRecord;
 };
 
+type SanitizedScopeLogs = SanitizedLogsData['resourceLogs'][number]['scopeLogs'][number];
+
+type SanitizedResourceLogs = SanitizedLogsData['resourceLogs'][number];
+
+const appendLogRecord = (records: Array<SanitizedLogRecord>, record: OtlpLogRecord): Array<SanitizedLogRecord> => {
+  const safeRecord = sanitizeLogRecord(record);
+
+  if (safeRecord !== undefined) records.push(safeRecord);
+
+  return records;
+};
+
+const appendScopeLogs = (
+  scopes: Array<SanitizedScopeLogs>,
+  scopeLog: (typeof OtlpLogsDataSchema.Type.resourceLogs)[number]['scopeLogs'][number],
+): Array<SanitizedScopeLogs> => {
+  if (!isTelemetryInstrumentationName(scopeLog.scope.name)) return scopes;
+  const records: Array<SanitizedLogRecord> = [];
+  const logRecords = Arr.reduce(scopeLog.logRecords, records, appendLogRecord);
+
+  if (Arr.isArrayNonEmpty(logRecords)) scopes.push({ scope: { name: scopeLog.scope.name }, logRecords });
+
+  return scopes;
+};
+
+const appendResourceLogs = (
+  resources: Array<SanitizedResourceLogs>,
+  resourceLog: (typeof OtlpLogsDataSchema.Type.resourceLogs)[number],
+): Array<SanitizedResourceLogs> => {
+  const scopes: Array<SanitizedScopeLogs> = [];
+  const scopeLogs = Arr.reduce(resourceLog.scopeLogs, scopes, appendScopeLogs);
+
+  if (Arr.isArrayNonEmpty(scopeLogs)) resources.push({ resource: sanitizeResource(resourceLog.resource), scopeLogs });
+
+  return resources;
+};
+
 const sanitizeLogs = (data: typeof OtlpLogsDataSchema.Type): SanitizedLogsData => {
-  let recordCount = 0;
-  const resourceLogs: Array<SanitizedLogsData['resourceLogs'][number]> = [];
+  const resources: Array<SanitizedResourceLogs> = [];
+  const resourceLogs = Arr.reduce(data.resourceLogs, resources, appendResourceLogs);
 
-  for (const resourceLog of data.resourceLogs) {
-    const scopeLogs: Array<SanitizedLogsData['resourceLogs'][number]['scopeLogs'][number]> = [];
-
-    for (const scopeLog of resourceLog.scopeLogs) {
-      if (!isTelemetryInstrumentationName(scopeLog.scope.name)) continue;
-
-      const logRecords = scopeLog.logRecords.flatMap((record) => {
-        const safeRecord = sanitizeLogRecord(record);
-
-        if (safeRecord === undefined) return [];
-        recordCount++;
-
-        return [safeRecord];
-      });
-
-      if (logRecords.length > 0) scopeLogs.push({ scope: { name: scopeLog.scope.name }, logRecords });
-    }
-
-    if (scopeLogs.length > 0) resourceLogs.push({ resource: sanitizeResource(resourceLog.resource), scopeLogs });
-  }
-
-  if (recordCount === 0) throw new TypeError('Telemetry payload has no approved log records');
+  if (Arr.isArrayEmpty(resourceLogs)) throw new TypeError('Telemetry payload has no approved log records');
 
   return decodeSanitizedLogsData({ resourceLogs });
 };
@@ -270,7 +291,7 @@ const sanitizeSpan = (span: OtlpSpan): MutableSanitizedSpan | undefined => {
     events,
     droppedEventsCount: countAfterRedaction(span.droppedEventsCount, span.events.length, events.length),
     status: { code: span.status.code },
-    links: span.links.map(sanitizeSpanLink),
+    links: Arr.map(span.links, sanitizeSpanLink),
     droppedLinksCount: span.droppedLinksCount ?? 0,
   };
 
@@ -280,32 +301,50 @@ const sanitizeSpan = (span: OtlpSpan): MutableSanitizedSpan | undefined => {
   return safeSpan;
 };
 
-const sanitizeTraces = (data: typeof OtlpTracesDataSchema.Type): SanitizedTraceData => {
-  let spanCount = 0;
-  const resourceSpans: Array<SanitizedTraceData['resourceSpans'][number]> = [];
+type SanitizedScopeSpans = SanitizedTraceData['resourceSpans'][number]['scopeSpans'][number];
 
-  for (const resourceSpan of data.resourceSpans) {
-    const scopeSpans: Array<SanitizedTraceData['resourceSpans'][number]['scopeSpans'][number]> = [];
+type SanitizedResourceSpans = SanitizedTraceData['resourceSpans'][number];
 
-    for (const scopeSpan of resourceSpan.scopeSpans) {
-      if (!isTelemetryInstrumentationName(scopeSpan.scope.name)) continue;
+const appendSpan = (spans: Array<SanitizedSpan>, span: OtlpSpan): Array<SanitizedSpan> => {
+  const safeSpan = sanitizeSpan(span);
 
-      const spans = scopeSpan.spans.flatMap((span) => {
-        const safeSpan = sanitizeSpan(span);
+  if (safeSpan !== undefined) spans.push(safeSpan);
 
-        if (safeSpan === undefined) return [];
-        spanCount++;
+  return spans;
+};
 
-        return [safeSpan];
-      });
+const appendScopeSpans = (
+  scopes: Array<SanitizedScopeSpans>,
+  scopeSpan: (typeof OtlpTracesDataSchema.Type.resourceSpans)[number]['scopeSpans'][number],
+): Array<SanitizedScopeSpans> => {
+  if (!isTelemetryInstrumentationName(scopeSpan.scope.name)) return scopes;
+  const records: Array<SanitizedSpan> = [];
+  const spans = Arr.reduce(scopeSpan.spans, records, appendSpan);
 
-      if (spans.length > 0) scopeSpans.push({ scope: { name: scopeSpan.scope.name }, spans });
-    }
+  if (Arr.isArrayNonEmpty(spans)) scopes.push({ scope: { name: scopeSpan.scope.name }, spans });
 
-    if (scopeSpans.length > 0) resourceSpans.push({ resource: sanitizeResource(resourceSpan.resource), scopeSpans });
+  return scopes;
+};
+
+const appendResourceSpans = (
+  resources: Array<SanitizedResourceSpans>,
+  resourceSpan: (typeof OtlpTracesDataSchema.Type.resourceSpans)[number],
+): Array<SanitizedResourceSpans> => {
+  const scopes: Array<SanitizedScopeSpans> = [];
+  const scopeSpans = Arr.reduce(resourceSpan.scopeSpans, scopes, appendScopeSpans);
+
+  if (Arr.isArrayNonEmpty(scopeSpans)) {
+    resources.push({ resource: sanitizeResource(resourceSpan.resource), scopeSpans });
   }
 
-  if (spanCount === 0) throw new TypeError('Telemetry payload has no approved spans');
+  return resources;
+};
+
+const sanitizeTraces = (data: typeof OtlpTracesDataSchema.Type): SanitizedTraceData => {
+  const resources: Array<SanitizedResourceSpans> = [];
+  const resourceSpans = Arr.reduce(data.resourceSpans, resources, appendResourceSpans);
+
+  if (Arr.isArrayEmpty(resourceSpans)) throw new TypeError('Telemetry payload has no approved spans');
 
   return decodeSanitizedTraceData({ resourceSpans });
 };
@@ -313,6 +352,14 @@ const sanitizeTraces = (data: typeof OtlpTracesDataSchema.Type): SanitizedTraceD
 const decodeTelemetryLogs = flow(decodeBoundedTelemetryValue, decodeOtlpLogsData, sanitizeLogs);
 
 const decodeTelemetryTraces = flow(decodeBoundedTelemetryValue, decodeOtlpTracesData, sanitizeTraces);
+
+const telemetryDecoder = Match.type<TelemetrySignal>().pipe(
+  Match.when('logs', () => decodeTelemetryLogs),
+  Match.when('traces', () => decodeTelemetryTraces),
+  Match.orElse(() => {
+    throw new TypeError('Unsupported telemetry signal');
+  }),
+);
 
 /** Select the ingress decoder; bounds are checked before OTLP decoding and sanitization. */
 export function decodeTelemetryPayload(signal: 'logs'): typeof decodeTelemetryLogs;
@@ -323,12 +370,5 @@ export function decodeTelemetryPayload(
 export function decodeTelemetryPayload(
   signal: TelemetrySignal,
 ): typeof decodeTelemetryLogs | typeof decodeTelemetryTraces {
-  switch (signal) {
-    case 'logs':
-      return decodeTelemetryLogs;
-    case 'traces':
-      return decodeTelemetryTraces;
-    default:
-      throw new TypeError('Unsupported telemetry signal');
-  }
+  return telemetryDecoder(signal);
 }

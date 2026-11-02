@@ -2,80 +2,20 @@
 import { FileCode, Gauge, Network, Shield } from '@lucide/vue';
 
 import { useHead, useNuxtApp, useRuntimeConfig, useSeoMeta, useState } from '#imports';
-import { absoluteUrl } from '#shared/site/siteUrl';
 import ComparisonForm from '~/components/comparison/ComparisonForm.vue';
 import SiteFooter from '~/components/SiteFooter.vue';
+import { homepageMetadata } from '~/utils/sitePresentation';
 
 const homepageHeroEntry = useState('homepage-hero-entry', () => 0);
 
 const showFormIntro = useNuxtApp().isHydrating === true;
 
-const title = 'Compare npm Package Versions | Can I Update?';
+const metadata = homepageMetadata(useRuntimeConfig().public.siteUrl);
 
-const description =
-  'Compare two versions of one public npm package. Review dependency changes, bundle estimates, and known security advisories. This does not guarantee compatibility.';
+// Nuxt head hooks register with the active setup scope; projections remain plain synchronous values.
+useHead(metadata.head);
 
-const siteUrl = useRuntimeConfig().public.siteUrl;
-
-const homepageUrl = siteUrl === '' ? undefined : absoluteUrl(siteUrl, '/');
-
-const applicationId = homepageUrl === undefined ? undefined : `${homepageUrl}#application`;
-
-useHead({
-  script: [
-    {
-      key: 'homepage-structured-data',
-      type: 'application/ld+json',
-      textContent: {
-        '@context': 'https://schema.org',
-        '@graph': [
-          {
-            '@type': 'WebSite',
-            '@id': homepageUrl === undefined ? undefined : `${homepageUrl}#website`,
-            name: 'Can I Update?',
-            description,
-            url: homepageUrl,
-            mainEntity: applicationId === undefined ? undefined : { '@id': applicationId },
-          },
-          {
-            '@type': 'WebApplication',
-            '@id': applicationId,
-            name: 'Can I Update?',
-            description,
-            url: homepageUrl,
-          },
-        ],
-      },
-    },
-  ],
-});
-
-const image = siteUrl === '' ? undefined : absoluteUrl(siteUrl, '/social-preview.png');
-
-useSeoMeta({
-  title,
-  description,
-  ogType: 'website',
-  ogSiteName: 'Can I Update?',
-  ogTitle: title,
-  ogDescription: description,
-  ogImage: image,
-  ogImageType: image === undefined ? undefined : 'image/png',
-  ogImageWidth: image === undefined ? undefined : 1200,
-  ogImageHeight: image === undefined ? undefined : 630,
-  ogImageAlt:
-    image === undefined
-      ? undefined
-      : 'Compare two versions of one public npm package. The evidence you need to make an informed update decision.',
-  twitterCard: 'summary_large_image',
-  twitterTitle: title,
-  twitterDescription: description,
-  twitterImage: image,
-  twitterImageAlt:
-    image === undefined
-      ? undefined
-      : 'Compare two versions of one public npm package. The evidence you need to make an informed update decision.',
-});
+useSeoMeta(metadata.seo);
 </script>
 
 <template>

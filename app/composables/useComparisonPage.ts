@@ -1,30 +1,48 @@
 import { useQuery, useQueryClient } from '@tanstack/vue-query';
-import type { QueryClient } from '@tanstack/vue-query';
-import type { H3Event } from 'h3';
+import { Boolean, flow, Option, Predicate } from 'effect';
+import { constFalse } from 'effect/Function';
 import type { $Fetch, H3Event$Fetch } from 'nitropack/types';
-import { computed, ref, toValue, type MaybeRefOrGetter } from 'vue';
+import { computed, ref, toValue, type ComputedRef, type MaybeRefOrGetter } from 'vue';
 
-import { setResponseStatus, useNuxtApp, useRequestEvent, useRequestFetch } from '#imports';
+import { useNuxtApp, useRequestEvent, useRequestFetch } from '#imports';
 import type { PackageDeclarationsResponse, PackageMeasurementsResponse } from '#shared/comparison/comparison.defs';
 import { rateLimitMessage } from '#shared/request/rateLimit.defs';
-import { isReviewedComparisonIndexable } from '#shared/site/reviewedComparisons';
 import type { TraceContext } from '#shared/telemetry/traceContext.defs';
-import { prefetchDeclarations } from '~/composables/comparisonDeclarationsPrefetch';
+import { prefetchComparisonForSsr, prefetchPageDeclarations } from '~/composables/comparisonPagePrefetch';
 import { comparisonTierTelemetry } from '~/composables/comparisonPageTelemetry';
 import type { ComparisonTierTelemetry } from '~/composables/comparisonPageTelemetry';
-import { prefetchStoredComparison, readStoredComparisonBriefing } from '~/composables/comparisonSsrPrefetch';
 import { packageComparisonQueryOptions } from '~/composables/packageComparisonQueryOptions';
-import type { PackageComparisonQueryOptions } from '~/composables/packageComparisonQueryOptions';
-import {
-  packageMeasurementsQueryOptions,
-  prefetchPackageMeasurements,
-} from '~/composables/packageMeasurementsQueryOptions';
+import { packageMeasurementsQueryOptions } from '~/composables/packageMeasurementsQueryOptions';
 import { useComparisonBriefing } from '~/composables/useComparisonBriefing';
 import { useComparisonIdentity } from '~/composables/useComparisonIdentity';
 import { useComparisonRoute } from '~/composables/useComparisonRoute';
 import { resolvedBriefingVersions } from '~/pages/[packageName]/comparisonView';
 
 type NuxtRequestFetch = H3Event$Fetch | $Fetch;
+
+const declaredFrom = Option.flatMapNullishOr(
+  (declarations: { readonly from: { readonly version: string } }) => declarations.from.version,
+);
+
+const declaredTo = Option.flatMapNullishOr(
+  (declarations: { readonly to: { readonly version: string } }) => declarations.to.version,
+);
+
+const displayVersion = (
+  declarations: ComputedRef<PackageDeclarationsResponse | undefined>,
+  select: (value: Option.Option<PackageDeclarationsResponse>) => Option.Option<string>,
+  fallback: ComputedRef<string>,
+): ComputedRef<string> => {
+  const versionOrFallback = Option.getOrElse(() => fallback.value);
+
+  return computed(() => versionOrFallback(select(Option.fromNullishOr(declarations.value))));
+};
+
+const pendingWithoutData = (readPending: () => boolean) =>
+  flow(Option.fromUndefinedOr, Option.match({ onNone: readPending, onSome: constFalse }));
+
+const unavailableWithoutData = (readData: () => PackageMeasurementsResponse | undefined) =>
+  Boolean.match({ onFalse: constFalse, onTrue: () => Predicate.isUndefined(readData()) });
 
 const useComparisonMeasurementsQuery = (
   requestFetch: NuxtRequestFetch,
@@ -34,19 +52,35 @@ const useComparisonMeasurementsQuery = (
   tierTelemetry?: ComparisonTierTelemetry,
 ) => {
   const queryClient = useQueryClient();
+
   const serverPrefetched = ref(false);
+
   const options = packageMeasurementsQueryOptions(requestFetch, packageName, fromVersion, toVersion, tierTelemetry);
+
   const query = useQuery(options);
 
-  // SSR observers keep their initial snapshot after the request cache is populated.
-  const measurements = computed(() => {
-    if (!import.meta.server || !serverPrefetched.value) return query.data.value;
+  const readQueryMeasurements = () => query.data.value;
 
-    return queryClient.getQueryData<PackageMeasurementsResponse>(toValue(options.queryKey)) ?? query.data.value;
+  // Captured readers stay with this observer; Option/Boolean branches retain lazy reactive dependencies.
+  const readMeasurements = Boolean.match({
+    onFalse: readQueryMeasurements,
+    onTrue: () =>
+      Option.getOrElse(
+        Option.fromNullishOr(queryClient.getQueryData<PackageMeasurementsResponse>(toValue(options.queryKey))),
+        readQueryMeasurements,
+      ),
   });
 
-  const isPending = computed(() => measurements.value === undefined && query.isPending.value);
-  const isUnavailable = computed(() => query.isError.value && measurements.value === undefined);
+  // SSR observers keep their initial snapshot after the request cache is populated.
+  const measurements = computed(() => readMeasurements(import.meta.server && serverPrefetched.value));
+
+  const pendingIfAbsent = pendingWithoutData(() => query.isPending.value);
+
+  const unavailableIfError = unavailableWithoutData(() => measurements.value);
+
+  const isPending = computed(() => pendingIfAbsent(measurements.value));
+
+  const isUnavailable = computed(() => unavailableIfError(query.isError.value));
 
   const markServerPrefetched = () => {
     serverPrefetched.value = import.meta.server;
@@ -80,8 +114,13 @@ const useComparisonDeclarationsQuery = (
   );
 
   const declarationsQuery = useQuery(declarationsOptions);
+
   const declarations = computed(() => declarationsQuery.data.value);
-  const isDeclarationsPending = computed(() => declarations.value === undefined && declarationsQuery.isPending.value);
+
+  const pendingIfAbsent = pendingWithoutData(() => declarationsQuery.isPending.value);
+
+  const isDeclarationsPending = computed(() => pendingIfAbsent(declarations.value));
+
   const resolved = computed(() => resolvedBriefingVersions(declarations.value));
 
   return {
@@ -137,70 +176,18 @@ const useComparisonPageQueries = (
   };
 };
 
-const prefetchComparisonForSsr = async ({
-  requestEvent,
-  requestFetch,
-  queryClient,
-  packageName,
-  from,
-  to,
-}: {
-  readonly requestEvent: H3Event | undefined;
-  readonly requestFetch: NuxtRequestFetch;
-  readonly queryClient: QueryClient;
-  readonly packageName: string;
-  readonly from: string;
-  readonly to: string;
-}): Promise<void> => {
-  const normalizedPackage = packageName.trim();
-  const normalizedFrom = from.trim();
-  const normalizedTo = to.trim();
-
-  if (requestEvent === undefined || normalizedPackage === '' || normalizedFrom === '' || normalizedTo === '') {
-    return;
-  }
-
-  await prefetchStoredComparison({
-    readStoredBriefing: () =>
-      readStoredComparisonBriefing(requestFetch, normalizedPackage, normalizedFrom, normalizedTo),
-    prefetchMeasurements: () =>
-      prefetchPackageMeasurements(requestFetch, queryClient, normalizedPackage, normalizedFrom, normalizedTo),
-    queryClient,
-    event: requestEvent,
-    packageName: normalizedPackage,
-    from: normalizedFrom,
-    to: normalizedTo,
-  });
-};
-
-/** Complete declaration status and identity work before considering the independent stored tiers. */
-const prefetchPageDeclarations = async (
-  queryClient: QueryClient,
-  options: PackageComparisonQueryOptions,
-  requestEvent: H3Event | undefined,
-  declarations: () => PackageDeclarationsResponse | undefined,
-  convergeIdentity: () => Promise<void>,
-): Promise<void> => {
-  const failureStatus = await prefetchDeclarations(queryClient, options);
-
-  // Use Nuxt's status bridge: app-side H3 and Nitro can use different event implementations.
-  if (requestEvent !== undefined && failureStatus !== undefined) setResponseStatus(requestEvent, failureStatus);
-
-  if (requestEvent !== undefined) {
-    requestEvent.context.comparisonIndexable = isReviewedComparisonIndexable(declarations());
-  }
-
-  await convergeIdentity();
-};
-
 export const useComparisonPage = async (pageTraceContext?: TraceContext) => {
   const { packageName, fromVersion, toVersion } = useComparisonRoute();
+
   const requestFetch = useRequestFetch();
+
   const requestEvent = import.meta.server ? useRequestEvent() : undefined;
+
   const queryClient = useQueryClient();
 
   const queries = useComparisonPageQueries(requestFetch, packageName, fromVersion, toVersion, pageTraceContext);
 
+  // Vue/Nuxt hooks require the synchronous setup scope, before any native await or Effect scheduling.
   const convergeIdentity = useComparisonIdentity(queries.declarations, queries.declarationsOptions);
 
   if (import.meta.server) {
@@ -230,8 +217,8 @@ export const useComparisonPage = async (pageTraceContext?: TraceContext) => {
 
   return {
     packageName,
-    displayFromVersion: computed(() => queries.declarations.value?.from.version ?? fromVersion.value),
-    displayToVersion: computed(() => queries.declarations.value?.to.version ?? toVersion.value),
+    displayFromVersion: displayVersion(queries.declarations, declaredFrom, fromVersion),
+    displayToVersion: displayVersion(queries.declarations, declaredTo, toVersion),
     ...queries.declarationState,
     ...queries.measurements,
     ...queries.briefing,

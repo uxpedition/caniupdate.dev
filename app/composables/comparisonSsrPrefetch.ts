@@ -1,4 +1,5 @@
 import type { QueryClient } from '@tanstack/vue-query';
+import { Effect, flow, String } from 'effect';
 import type { H3Event } from 'h3';
 import type { $Fetch, H3Event$Fetch } from 'nitropack/types';
 
@@ -18,14 +19,66 @@ type StoredComparisonPrefetch = {
   readonly to: string;
 };
 
-const matchesRequestedIdentity = (
+const isBlankSelector = flow(String.trim, String.isEmpty);
+
+const measurementRejected = (): false => false;
+
+const startReviewedMeasurements = Effect.fnUntraced(function* (
+  event: StoredComparisonPrefetch['event'],
+  prefetchMeasurements: StoredComparisonPrefetch['prefetchMeasurements'],
+) {
+  if (event.context.comparisonIndexable === true) {
+    // Invocation throws stay outside the stored-read recovery region; only Promise rejections become false.
+    return yield* Effect.sync(() => prefetchMeasurements().catch(measurementRejected));
+  }
+
+  return undefined;
+});
+
+const hydrateStoredComparison = Effect.fnUntraced(function* (
   stored: StoredBriefingResult,
+  queryClient: QueryClient,
   packageName: string,
   from: string,
   to: string,
-): stored is Extract<StoredBriefingResult, { status: 'available' }> =>
-  stored.status === 'available' && stored.packageName === packageName && stored.from === from && stored.to === to;
+) {
+  if (stored.status !== 'available' || stored.packageName !== packageName || stored.from !== from || stored.to !== to) {
+    return false;
+  }
 
+  yield* Effect.sync(() =>
+    queryClient.setQueryData<PackageBriefingResponse>(packageBriefingQueryKey(packageName, from, to), {
+      packageName: stored.packageName,
+      from: stored.from,
+      to: stored.to,
+      briefing: stored.briefing,
+    }),
+  );
+
+  return true;
+});
+
+const selectMeasurements = Effect.fnUntraced(function* (
+  prefetchMeasurements: StoredComparisonPrefetch['prefetchMeasurements'],
+  reviewed: Promise<boolean> | undefined,
+) {
+  if (reviewed !== undefined) return reviewed;
+
+  return yield* Effect.sync(() => prefetchMeasurements());
+});
+
+const markCompleteComparison = Effect.fnUntraced(function* (
+  event: StoredComparisonPrefetch['event'],
+  measurementsSucceeded: boolean,
+) {
+  if (measurementsSucceeded) {
+    yield* Effect.sync(() => {
+      event.context.comparisonHtmlCacheable = true;
+    });
+  }
+});
+
+// Encode the package once as one native URI segment, including the native malformed-surrogate failure.
 /** Fetch and strictly decode the stored result for the exact server-resolved comparison. */
 export const readStoredComparisonBriefing = async (
   requestFetch: NuxtRequestFetch,
@@ -50,27 +103,19 @@ export const prefetchStoredComparison = async ({
   from,
   to,
 }: StoredComparisonPrefetch): Promise<void> => {
-  if (packageName.trim() === '' || from.trim() === '' || to.trim() === '') return;
+  if (isBlankSelector(packageName) || isBlankSelector(from) || isBlankSelector(to)) return;
 
-  // Reviewed facts must not wait for AI availability. Other routes retain stored-hit-only collection.
-  const reviewedMeasurements =
-    event.context.comparisonIndexable === true ? prefetchMeasurements().catch(() => false) : undefined;
+  const reviewedMeasurements = Effect.runSync(startReviewedMeasurements(event, prefetchMeasurements));
 
+  // Native awaits preserve the library callback turns, including the finally await on a miss.
+  // Effect.promise adds a .then/resume boundary; runPromise adds another exit continuation.
   try {
     const stored = await readStoredBriefing();
 
-    if (!matchesRequestedIdentity(stored, packageName, from, to)) return;
+    if (!Effect.runSync(hydrateStoredComparison(stored, queryClient, packageName, from, to))) return;
 
-    queryClient.setQueryData<PackageBriefingResponse>(packageBriefingQueryKey(packageName, from, to), {
-      packageName: stored.packageName,
-      from: stored.from,
-      to: stored.to,
-      briefing: stored.briefing,
-    });
-
-    if (!(await (reviewedMeasurements ?? prefetchMeasurements()))) return;
-
-    event.context.comparisonHtmlCacheable = true;
+    const measurementsSucceeded = await Effect.runSync(selectMeasurements(prefetchMeasurements, reviewedMeasurements));
+    Effect.runSync(markCompleteComparison(event, measurementsSucceeded));
   } catch {
     // Evidence, storage, or protocol failures opt out of caching and preserve the browser's existing POST path.
   } finally {

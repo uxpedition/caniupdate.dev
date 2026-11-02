@@ -1,4 +1,4 @@
-import { Effect, Tracer } from 'effect';
+import { Cause, Effect, Option, Predicate, Record as Rec, Result, Schema, Tracer } from 'effect';
 import { FetchHttpClient, HttpClient } from 'effect/http';
 
 import { generateBriefing } from '../../server/comparison/briefing/generation';
@@ -25,6 +25,11 @@ export interface GenerationTraceStorage {
 }
 
 type TraceableRecord = { traceContext?: TraceContext; packet?: BriefingEvidence };
+
+export type GenerationTraceResult<T extends TraceableRecord> = {
+  readonly record: Omit<T, 'traceContext'> & { traceContext?: TraceContext };
+  readonly generationContext?: TraceContext;
+};
 
 export type BriefingFlowEvent =
   | 'briefing.job.settled'
@@ -57,17 +62,37 @@ export type BriefingFlowFields = BriefingFlowCorrelation & {
   readonly revision?: string;
 };
 
-/** Identity from the packet and the generation root from the trace context; each is absent when not resolvable. */
-export const flowCorrelation = (record: TraceableRecord | undefined): BriefingFlowCorrelation => {
-  if (record === undefined) return {};
+const emptyCorrelation = (): BriefingFlowCorrelation => ({});
 
-  const identity = record.packet === undefined ? {} : comparisonTelemetryAttributes(record.packet);
-  const generation = decodeTraceContext(record.traceContext);
+const attributesOrEmpty = Option.getOrElse(emptyCorrelation);
 
-  return generation === undefined
-    ? identity
-    : { ...identity, linkedTraceId: generation.traceId, linkedSpanId: generation.spanId };
+const packetAttributes = (record: TraceableRecord): BriefingFlowCorrelation =>
+  attributesOrEmpty(
+    Option.gen(function* () {
+      yield* Option.fromUndefinedOr(record.packet);
+      // Preserve the conditional's second live read, including a getter that changes to undefined.
+      const packet = yield* Option.fromUndefinedOr(record.packet);
+
+      return comparisonTelemetryAttributes(packet);
+    }),
+  );
+
+const correlationFromRecord = (record: TraceableRecord): BriefingFlowCorrelation => {
+  const identity = packetAttributes(record);
+
+  return Option.fromUndefinedOr(decodeTraceContext(record.traceContext)).pipe(
+    Option.match({
+      onNone: () => identity,
+      onSome: (generation) => ({ ...identity, linkedTraceId: generation.traceId, linkedSpanId: generation.spanId }),
+    }),
+  );
 };
+
+const correlationOrEmpty = Option.match({ onNone: emptyCorrelation, onSome: correlationFromRecord });
+
+/** Identity from the packet and the generation root from the trace context; each is absent when not resolvable. */
+export const flowCorrelation = (record: TraceableRecord | undefined): BriefingFlowCorrelation =>
+  correlationOrEmpty(Option.fromUndefinedOr(record));
 
 /**
  * Best-effort diagnostic record. It is never awaited, so the job lock and the Queue ack do not wait on the exporter,
@@ -79,18 +104,16 @@ export const emitBriefingFlowEvent = (
   options: TelemetryRuntimeOptions,
   waitUntil?: TelemetryWaitUntil,
 ): void => {
-  // Every synchronous failure here (effect construction, runtime setup, or the lifecycle hook) stays inside this
-  // function: the caller's ack, lock, and terminal ordering must not depend on a diagnostic.
-  try {
+  // The native runner's own .then and optional lifecycle call are intentional: assimilating its result through
+  // Effect would change getter/receiver behavior and waitUntil scheduling. Result isolates synchronous failures.
+  Result.try(() => {
     const emission = runWithTelemetry(Effect.logInfo(event).pipe(Effect.annotateLogs(fields)), options, waitUntil).then(
       () => undefined,
       () => undefined,
     );
 
     waitUntil?.(emission);
-  } catch {
-    // Dropped: a failed diagnostic is not a failed job.
-  }
+  });
 };
 
 type WritableTelemetryOptions = { -readonly [K in keyof TelemetryRuntimeOptions]: TelemetryRuntimeOptions[K] };
@@ -101,23 +124,57 @@ export type GenerationTraceEvent = 'briefing.generation.accepted' | 'briefing.ge
 
 export type RunningLease = { readonly fence: number; readonly generationContext?: TraceContext };
 
-const telemetryHeadersFrom = (input?: string): Record<string, string> | undefined => {
-  const decoded = decodeTelemetryHeaders(input);
-
-  return Object.keys(decoded).length === 0 ? undefined : decoded;
-};
+const headersOrAbsent = Option.filter<Record<string, string>>(Predicate.not(Rec.isEmptyRecord));
 
 export const briefingTelemetryOptions = (endpoint?: string, headers?: string): TelemetryRuntimeOptions => {
-  const decodedHeaders = telemetryHeadersFrom(headers);
-
+  const decodedHeaders = headersOrAbsent(Option.some(decodeTelemetryHeaders(headers)));
   const options: WritableTelemetryOptions = { serviceName: 'can-i-update-briefing' };
 
-  if (endpoint !== undefined) options.endpoint = endpoint;
-
-  if (decodedHeaders !== undefined) options.headers = decodedHeaders;
+  Option.map(Option.fromUndefinedOr(endpoint), (value) => {
+    options.endpoint = value;
+  });
+  Option.map(decodedHeaders, (value) => {
+    options.headers = value;
+  });
 
   return options;
 };
+
+const isAcceptance = Schema.is(Schema.Literal('briefing.generation.accepted'));
+
+const persistGenerationRoot = Effect.fnUntraced(function* <T extends TraceableRecord>(
+  storage: GenerationTraceStorage,
+  key: string,
+  record: T,
+  event: GenerationTraceEvent,
+  identityAttributes: BriefingFlowCorrelation,
+) {
+  const span = yield* Effect.currentSpan;
+  const generationContext = decodeTraceContext({ traceId: span.traceId, spanId: span.spanId });
+
+  if (generationContext === undefined) {
+    if (isAcceptance(event)) {
+      yield* Effect.tryPromise({
+        try: () => storage.put(key, record),
+        catch: (cause) => new Cause.UnknownError(cause),
+      });
+    }
+
+    return { record };
+  }
+
+  const tracedRecord = { ...record, traceContext: generationContext };
+  yield* Effect.tryPromise({
+    try: () => storage.put(key, tracedRecord),
+    catch: (cause) => new Cause.UnknownError(cause),
+  });
+  yield* Effect.logInfo(event).pipe(
+    Effect.annotateLogs({ ...generationContext, ...identityAttributes }),
+    Effect.ignore,
+  );
+
+  return { record: tracedRecord, generationContext };
+});
 
 /** Called under the Durable Object lock so submitters and a Queue run adopt one persisted root context. */
 export const ensureGenerationTraceContext = async <T extends TraceableRecord>(
@@ -127,49 +184,57 @@ export const ensureGenerationTraceContext = async <T extends TraceableRecord>(
   event: GenerationTraceEvent,
   options: TelemetryRuntimeOptions = briefingTelemetryOptions(),
   waitUntil?: TelemetryWaitUntil,
-): Promise<{
-  readonly record: Omit<T, 'traceContext'> & { traceContext?: TraceContext };
-  readonly generationContext?: TraceContext;
-}> => {
-  const existing = decodeTraceContext(record.traceContext);
+): Promise<GenerationTraceResult<T>> => {
+  const existing = Option.fromUndefinedOr(decodeTraceContext(record.traceContext));
 
-  if (existing !== undefined) return { record, generationContext: existing };
+  // Keep the native async boundary: reuse returns without awaiting a runtime or reading packet/snapshot getters.
+  if (Option.isSome(existing)) return { record, generationContext: existing.value };
 
+  // A native spread snapshots every enumerable getter before deletion; Struct.omit would skip traceContext's getter.
   const withoutTraceContext = { ...record };
   delete withoutTraceContext.traceContext;
-  const identityAttributes = record.packet === undefined ? {} : comparisonTelemetryAttributes(record.packet);
+  const identityAttributes = packetAttributes(record);
 
-  const eventProgram = Effect.gen(function* () {
-    const span = yield* Effect.currentSpan;
-    const generationContext = decodeTraceContext({ traceId: span.traceId, spanId: span.spanId });
-
-    if (generationContext === undefined) {
-      if (event === 'briefing.generation.accepted') {
-        yield* Effect.tryPromise({ try: () => storage.put(key, withoutTraceContext), catch: (cause) => cause });
-      }
-
-      return { record: withoutTraceContext };
-    }
-
-    const tracedRecord = { ...withoutTraceContext, traceContext: generationContext };
-    yield* Effect.tryPromise({ try: () => storage.put(key, tracedRecord), catch: (cause) => cause });
-    yield* Effect.logInfo(event).pipe(
-      Effect.annotateLogs({ ...generationContext, ...identityAttributes }),
-      Effect.ignore,
-    );
-
-    return { record: tracedRecord, generationContext };
-  }).pipe(Effect.withSpan(event, { root: true, attributes: identityAttributes }));
+  const eventProgram = persistGenerationRoot(storage, key, withoutTraceContext, event, identityAttributes).pipe(
+    // Unwrap only this persistence adapter's typed failures before the span/runner observes them.
+    // Defects, including an original UnknownError, retain their original cause and failure category.
+    Effect.mapError((failure) => (Cause.isUnknownError(failure) ? failure.cause : failure)),
+    Effect.withSpan(event, { root: true, attributes: identityAttributes }),
+  );
 
   try {
     return await runWithTelemetry(eventProgram, options, waitUntil);
   } catch {
-    // A trace-context write is optional, but the new job record itself is mandatory and must still fail normally.
-    if (event === 'briefing.generation.accepted') await storage.put(key, withoutTraceContext);
+    // Native await preserves Promise assimilation and raw rejection identity for the mandatory fallback write.
+    if (isAcceptance(event)) await storage.put(key, withoutTraceContext);
 
     return { record: withoutTraceContext };
   }
 };
+
+const generateInSpan = Effect.fnUntraced(function* (
+  packet: BriefingEvidence,
+  config: Parameters<typeof generateBriefing>[1],
+  generationContext: TraceContext | undefined,
+  identityAttributes: BriefingFlowCorrelation,
+) {
+  const span = yield* Effect.currentSpan;
+  const annotations: GenerationLogAnnotations = { traceId: span.traceId, spanId: span.spanId };
+
+  Option.map(Option.fromUndefinedOr(generationContext), (context) => {
+    annotations.parentSpanId = context.spanId;
+  });
+
+  yield* Effect.logInfo('briefing.generation.started').pipe(
+    Effect.annotateLogs({ ...annotations, ...identityAttributes }),
+    Effect.ignore,
+  );
+
+  return yield* generateBriefing(packet, config).pipe(
+    Effect.provideService(HttpClient.TracerPropagationEnabled, false),
+    Effect.provide(FetchHttpClient.layer),
+  );
+});
 
 /** Run one provider call as a child of the durable root without keeping a span alive across Queue delivery. */
 export const runTracedGeneration = (
@@ -177,30 +242,18 @@ export const runTracedGeneration = (
   config: Parameters<typeof generateBriefing>[1],
   generationContext?: TraceContext,
 ) => {
-  const generationParent =
-    generationContext === undefined ? undefined : Tracer.externalSpan({ ...generationContext, sampled: true });
+  const generationParent = Option.map(Option.fromUndefinedOr(generationContext), (context) =>
+    Tracer.externalSpan({ ...context, sampled: true }),
+  );
 
   const identityAttributes = comparisonTelemetryAttributes(packet);
 
-  const spanOptions = {
-    ...(generationParent === undefined ? { root: true } : { parent: generationParent }),
-    attributes: identityAttributes,
-  };
+  const spanOptions = Option.match(generationParent, {
+    onNone: () => ({ root: true, attributes: identityAttributes }),
+    onSome: (parent) => ({ parent, attributes: identityAttributes }),
+  });
 
-  return Effect.gen(function* () {
-    const span = yield* Effect.currentSpan;
-    const annotations: GenerationLogAnnotations = { traceId: span.traceId, spanId: span.spanId };
-
-    if (generationContext !== undefined) annotations.parentSpanId = generationContext.spanId;
-
-    yield* Effect.logInfo('briefing.generation.started').pipe(
-      Effect.annotateLogs({ ...annotations, ...identityAttributes }),
-      Effect.ignore,
-    );
-
-    return yield* generateBriefing(packet, config).pipe(
-      Effect.provideService(HttpClient.TracerPropagationEnabled, false),
-      Effect.provide(FetchHttpClient.layer),
-    );
-  }).pipe(Effect.withSpan('briefing.generation', spanOptions));
+  return generateInSpan(packet, config, generationContext, identityAttributes).pipe(
+    Effect.withSpan('briefing.generation', spanOptions),
+  );
 };

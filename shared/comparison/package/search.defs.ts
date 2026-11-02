@@ -1,4 +1,4 @@
-import { Schema } from 'effect';
+import { Array, Schema } from 'effect';
 
 const RegistryPackageLinksSchema = Schema.Struct({
   npm: Schema.String,
@@ -71,6 +71,8 @@ type ParsedPackage = ParsedPackagesSearchResult['data'][number];
 
 type ParsedPackageBuilder = { -readonly [Key in keyof ParsedPackage]: ParsedPackage[Key] };
 
+const OPTIONAL_PACKAGE_FIELDS = ['description', 'license'] as const;
+
 // Schema-derived output is readonly; the builder owns this object until it returns it.
 function toParsedPackage(pkg: RegistryPackage): ParsedPackage {
   const parsed: ParsedPackageBuilder = {
@@ -79,16 +81,16 @@ function toParsedPackage(pkg: RegistryPackage): ParsedPackage {
     versionPublishedAt: pkg.date,
   };
 
-  if (pkg.description !== undefined) parsed.description = pkg.description;
+  return Array.reduce(OPTIONAL_PACKAGE_FIELDS, parsed, (result, field) => {
+    if (pkg[field] !== undefined) result[field] = pkg[field];
 
-  if (pkg.license !== undefined) parsed.license = pkg.license;
-
-  return parsed;
+    return result;
+  });
 }
 
 export function toSearchResults(response: RegistryPackagesSearchResponse): ParsedPackagesSearchResult {
   return {
-    data: response.objects.map(({ package: pkg }) => toParsedPackage(pkg)),
+    data: Array.map(response.objects, ({ package: pkg }) => toParsedPackage(pkg)),
 
     total: response.total,
     time: response.time,

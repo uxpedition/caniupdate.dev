@@ -1,10 +1,25 @@
-import { Predicate, Schema } from 'effect';
+import { Match, Option, Predicate, Result, Schema } from 'effect';
 
 import { TelemetryComparisonPackageSchema, TelemetryComparisonVersionSchema } from './telemetry.schema';
 
 const isPackage = Schema.is(TelemetryComparisonPackageSchema);
 
 const isVersion = Schema.is(TelemetryComparisonVersionSchema);
+
+const resolvedVersion = Match.type<string | { readonly version: string }>().pipe(
+  Match.when(Predicate.isString, (version) => version),
+  Match.orElse((resolved) => resolved.version),
+);
+
+const packageEvidence = Option.liftPredicate(isPackage);
+
+const versionEvidence = Option.liftPredicate(isVersion);
+
+const noAttributes = (): ComparisonTelemetryAttributes => ({});
+
+const attributesOrEmpty = Option.getOrElse(noAttributes);
+
+const readableAttributesOrEmpty = Result.getOrElse(noAttributes);
 
 type ComparisonTelemetryKey = 'comparison.package.name' | 'comparison.version.from' | 'comparison.version.to';
 
@@ -16,20 +31,26 @@ export const comparisonTelemetryAttributes = (comparison: {
   readonly from: string | { readonly version: string };
   readonly to: string | { readonly version: string };
 }): ComparisonTelemetryAttributes => {
-  try {
-    const { packageName, from: resolvedFrom, to: resolvedTo } = comparison;
-    const from = Predicate.isString(resolvedFrom) ? resolvedFrom : resolvedFrom.version;
-    const to = Predicate.isString(resolvedTo) ? resolvedTo : resolvedTo.version;
+  return readableAttributesOrEmpty(
+    Result.try(() => {
+      // Read all three properties before either conditional version read. The native trap boundary stays synchronous.
+      const { packageName, from: resolvedFrom, to: resolvedTo } = comparison;
+      const from = resolvedVersion(resolvedFrom);
+      const to = resolvedVersion(resolvedTo);
 
-    if (!isPackage(packageName) || !isVersion(from) || !isVersion(to)) return {};
+      return attributesOrEmpty(
+        Option.gen(function* () {
+          yield* packageEvidence(packageName);
+          yield* versionEvidence(from);
+          yield* versionEvidence(to);
 
-    return {
-      'comparison.package.name': packageName,
-      'comparison.version.from': from,
-      'comparison.version.to': to,
-    };
-  } catch {
-    // Incomplete or unreadable metadata is absent evidence, never an application failure.
-    return {};
-  }
+          return {
+            'comparison.package.name': packageName,
+            'comparison.version.from': from,
+            'comparison.version.to': to,
+          };
+        }),
+      );
+    }),
+  );
 };

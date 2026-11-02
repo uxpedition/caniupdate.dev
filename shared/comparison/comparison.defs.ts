@@ -38,23 +38,7 @@ export type AdvisoryGroup = typeof AdvisoryGroupSchema.Type;
 
 export type AdvisoryComparison = typeof AdvisoryComparisonSchema.Type;
 
-type ModuleDeclaration = Pick<ParsedPackageVersion['moduleFormat'], 'type' | 'main' | 'module'>;
-
-type TypeDeclaration = Pick<ParsedPackageVersion['moduleFormat'], 'types' | 'typings' | 'typesVersions'> & {
-  /** Full map retains condition context and ordering, including nested type conditions. */
-  exports: ParsedPackageVersion['moduleFormat']['exports'] | null;
-};
-
-export type DeclarationComparison = {
-  dependencies: DeclarationChange<DependencyRequirement>[];
-  peers: DeclarationChange<PeerRequirement>[];
-  node: ValueComparison<string>;
-  moduleFormat: ValueComparison<ModuleDeclaration>;
-  exports: ValueComparison<Exclude<ParsedPackageVersion['moduleFormat']['exports'], undefined>>;
-  types: ValueComparison<TypeDeclaration>;
-  licenses: { changed: boolean; from: string[]; to: string[]; added: string[]; removed: string[] };
-  installScripts: DeclarationChange<string>[];
-};
+export type DeclarationComparison = typeof DeclarationComparisonSchema.Type;
 
 export type MeasurementComparison = typeof MeasurementComparisonSchema.Type;
 
@@ -69,12 +53,7 @@ export type DeclaredPackageVersion = ParsedPackageVersion;
 /** Manifest fields plus measurement evidence; what the measurements route returns per version. */
 export type MeasuredPackageVersion = typeof MeasuredPackageVersionSchema.Type;
 
-export type PackageDeclarationsResponse = {
-  packageName: string;
-  from: DeclaredPackageVersion;
-  to: DeclaredPackageVersion;
-  comparison: DeclarationComparison;
-};
+export type PackageDeclarationsResponse = typeof PackageDeclarationsResponseSchema.Type;
 
 export type PackageMeasurementsResponse = typeof PackageMeasurementsResponseSchema.Type;
 

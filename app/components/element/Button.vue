@@ -56,6 +56,9 @@ const props = withDefaults(defineProps<ButtonProps>(), {
   type: 'button',
 });
 
+// Reka Primitive forwards attrs to `as` or merges them into its asChild Slot.
+// Keep this native prop adapter: a button-only type must not override a child's
+// type or leak onto a non-button element (reka-ui/src/Primitive/Primitive.ts).
 const buttonType = computed(() => {
   if (props.asChild || props.as !== 'button') {
     return undefined;

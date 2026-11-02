@@ -2,7 +2,7 @@ import { Buffer } from 'node:buffer';
 import type { ReadableEventMap } from 'node:stream';
 import { createGunzip, type Gunzip } from 'node:zlib';
 
-import { Cause, Effect, Exit, Fiber, Queue, Scope, Stream } from 'effect';
+import { Cause, Effect, Exit, Fiber, Iterable, Number as Num, Predicate, Queue, Scope, Stream } from 'effect';
 import { extract, type Extract as TarStreamExtract } from 'tar-stream';
 
 const MAX_ARCHIVE_BYTES = 32 * 1024 * 1024;
@@ -10,6 +10,8 @@ const MAX_ARCHIVE_BYTES = 32 * 1024 * 1024;
 const COMPRESSED_FEED_CHUNK_BYTES = 64 * 1024;
 
 const ARCHIVE_TRAILER_BYTES = 1024;
+
+const isNonZeroByte = (byte: number): boolean => !Num.Equivalence(byte, 0);
 
 type EventAdapter = {
   addDrain(listener: () => void): void;
@@ -51,8 +53,22 @@ const TARBALL_FAILURE_MESSAGE = 'Tarball inspection failed';
 
 // Error instances keep identity; non-Error causes from Node or Effect boundaries are kept on `cause`.
 export function toTarballError(cause: unknown): Error {
-  return cause instanceof Error ? cause : new Error(TARBALL_FAILURE_MESSAGE, { cause });
+  return Predicate.isError(cause) ? cause : new Error(TARBALL_FAILURE_MESSAGE, { cause });
 }
+
+// Native await skips own then accessors on SDK Promises. The async leaf must return void:
+// returning the SDK value would assimilate that opaque value again.
+export const awaitNativeTarballOperation = <A>(operation: () => Promise<A>): Effect.Effect<A, Error> =>
+  Effect.callback<A, unknown>((resume) => {
+    void (async () => {
+      try {
+        const value = await operation();
+        resume(Effect.succeed(value));
+      } catch (cause) {
+        resume(Effect.fail(cause));
+      }
+    })();
+  }).pipe(Effect.mapError(toTarballError));
 
 function destroyStream(
   stream: { destroy(error?: Error): void; listenerCount(event: 'error'): number },
@@ -195,8 +211,8 @@ function writeGunzipChunk(gunzip: Gunzip, events: EventAdapter, chunk: Buffer): 
 
 function feedCompressed(gunzip: Gunzip, events: EventAdapter, body: Buffer): Effect.Effect<void, Error> {
   return Effect.gen(function* () {
-    for (let offset = 0; offset < body.length; offset += COMPRESSED_FEED_CHUNK_BYTES) {
-      const end = Math.min(body.length, offset + COMPRESSED_FEED_CHUNK_BYTES);
+    for (let offset = 0; Num.isLessThan(offset, body.length); offset = Num.sum(offset, COMPRESSED_FEED_CHUNK_BYTES)) {
+      const end = Num.min(body.length, Num.sum(offset, COMPRESSED_FEED_CHUNK_BYTES));
       yield* writeGunzipChunk(gunzip, events, body.subarray(offset, end));
     }
 
@@ -211,30 +227,36 @@ function asBufferChunk(chunk: Uint8Array): Buffer {
 }
 
 function retainTail(tail: Buffer, tailLength: number, chunk: Buffer): number {
-  if (chunk.length >= tail.length) {
-    tail.set(chunk.subarray(chunk.length - tail.length));
+  if (Num.isGreaterThanOrEqualTo(chunk.length, tail.length)) {
+    tail.set(chunk.subarray(Num.subtract(chunk.length, tail.length)));
 
     return tail.length;
   }
 
-  const nextLength = Math.min(tail.length, tailLength + chunk.length);
-  const retained = nextLength - chunk.length;
+  const nextLength = Num.min(tail.length, Num.sum(tailLength, chunk.length));
+  const retained = Num.subtract(nextLength, chunk.length);
 
-  if (retained > 0) tail.copyWithin(0, tailLength - retained, tailLength);
+  if (Num.isGreaterThan(retained, 0)) tail.copyWithin(0, Num.subtract(tailLength, retained), tailLength);
   tail.set(chunk, retained);
 
   return nextLength;
 }
 
-function inspectArchiveTrailer(total: number, tail: Buffer, tailLength: number): void {
-  if (total < ARCHIVE_TRAILER_BYTES || total % 512 !== 0 || tailLength < ARCHIVE_TRAILER_BYTES) {
-    throw new Error('Incomplete tarball archive');
+const inspectArchiveTrailer = Effect.fnUntraced(function* (
+  total: number,
+  tail: Buffer,
+  tailLength: number,
+): Effect.fn.Return<void, Error> {
+  if (
+    Num.isLessThan(total, ARCHIVE_TRAILER_BYTES) ||
+    Num.remainder(total, 512) !== 0 ||
+    Num.isLessThan(tailLength, ARCHIVE_TRAILER_BYTES)
+  ) {
+    return yield* Effect.fail(new Error('Incomplete tarball archive'));
   }
 
-  for (let index = 0; index < ARCHIVE_TRAILER_BYTES; index++) {
-    if (tail[index] !== 0) throw new Error('Incomplete tarball archive');
-  }
-}
+  if (Iterable.some(tail, isNonZeroByte)) return yield* Effect.fail(new Error('Incomplete tarball archive'));
+});
 
 // Gunzip's 'data' listener is untyped; non-binary output is rejected here, before it reaches the consumer.
 function decompressedChunkListener(
@@ -309,22 +331,18 @@ function consumeGunzip(
   return Effect.gen(function* () {
     yield* Stream.runForEach(decompressedChunks(gunzip, signalReady), (chunk) =>
       Effect.gen(function* () {
-        yield* Effect.try({
-          try: () => {
-            const nextTotal = total + chunk.length;
+        const nextTotal = Num.sum(total, chunk.length);
 
-            if (nextTotal > MAX_ARCHIVE_BYTES) throw new Error('Tarball exceeds archive byte limit');
-            total = nextTotal;
-            tailLength = retainTail(tail, tailLength, chunk);
-          },
-          catch: toTarballError,
-        });
+        if (Num.isGreaterThan(nextTotal, MAX_ARCHIVE_BYTES))
+          return yield* Effect.fail(new Error('Tarball exceeds archive byte limit'));
+        total = nextTotal;
+        tailLength = yield* Effect.try({ try: () => retainTail(tail, tailLength, chunk), catch: toTarballError });
 
         yield* writeParserChunk(parser, events, chunk);
         yield* Effect.try({ try: () => gunzip.resume(), catch: toTarballError });
       }),
     );
-    yield* Effect.try({ try: () => inspectArchiveTrailer(total, tail, tailLength), catch: toTarballError });
+    yield* inspectArchiveTrailer(total, tail, tailLength);
   });
 }
 

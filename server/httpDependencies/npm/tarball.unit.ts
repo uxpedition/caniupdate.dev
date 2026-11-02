@@ -57,6 +57,61 @@ function getPair(from: RegistryVersionManifest, to: RegistryVersionManifest) {
 }
 
 describe('published tarball evidence', () => {
+  it.each(['fetchPromise', 'responseValue', 'readPromise', 'cancelPromise'] as const)(
+    'keeps verified archive evidence when native SDK instrumentation decorates %s',
+    async (mode) => {
+      const content = 'export const value = 42;';
+      const body = await archive([{ name: 'package/index.js', body: content }]);
+      const response = respond(body);
+      const fetched = Promise.resolve(response);
+      let thenReads = 0;
+
+      const instrument = <Target extends object>(target: Target): Target => {
+        Object.defineProperty(target, 'then', {
+          configurable: true,
+          get() {
+            thenReads++;
+            throw new Error('Unexpected native SDK then inspection');
+          },
+        });
+
+        return target;
+      };
+
+      if (mode === 'fetchPromise') instrument(fetched);
+
+      if (mode === 'responseValue') instrument(response);
+
+      if (mode === 'readPromise' || mode === 'cancelPromise') {
+        const stream = response.body;
+
+        if (stream === null) throw new Error('The archive fixture must have a stream');
+        const reader = stream.getReader();
+        const read = reader.read.bind(reader);
+        const cancel = reader.cancel.bind(reader);
+        Object.defineProperty(reader, mode === 'readPromise' ? 'read' : 'cancel', {
+          value: () => instrument(mode === 'readPromise' ? read() : cancel()),
+        });
+        Object.defineProperty(stream, 'getReader', { value: () => reader });
+      }
+
+      // Mock settlement tracking would itself observe the decorated Promise's then accessor.
+      vi.stubGlobal('fetch', () => fetched);
+      const result = await Effect.runPromise(getPackageTarball(manifest(body)));
+
+      expect(result.status).toBe('available');
+      expect(result.files).toEqual([
+        {
+          path: 'index.js',
+          type: 'file',
+          size: Buffer.byteLength(content),
+          sha256: createHash('sha256').update(content).digest('hex'),
+        },
+      ]);
+      expect(thenReads).toBe(0);
+    },
+  );
+
   it('keeps the verified inventory when install source exceeds its separate capture limit', async () => {
     const body = await archive([{ name: 'package/install.js', body: `/*${'x'.repeat(256 * 1024)}*/` }]);
     const metadata = { ...manifest(body), scripts: { postinstall: 'node install.js' } };

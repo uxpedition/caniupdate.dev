@@ -4,6 +4,24 @@ import { TELEMETRY_MAX_BODY_BYTES } from '../api/telemetry/_internals/ingress';
 import { withTelemetryIngress } from './telemetryWorker';
 
 describe('telemetry-aware Worker entry', () => {
+  it('does not disguise a broken live endpoint binding as disabled telemetry', async () => {
+    let reads = 0;
+
+    const environment = {
+      NUXT_PUBLIC_TELEMETRY_ENABLED: 'true',
+      get NUXT_OTEL_ENDPOINT() {
+        reads += 1;
+
+        return reads === 1 ? 'http://127.0.0.1:4318' : undefined;
+      },
+    };
+
+    const fetch = withTelemetryIngress(() => new Response('Nitro'));
+    const request = new Request('http://localhost:3000/api/telemetry/v1/logs');
+
+    await expect(fetch(request, environment, { waitUntil: () => undefined })).rejects.toBeInstanceOf(TypeError);
+  });
+
   it('rejects unsupported telemetry signals before the Nitro adapter', async () => {
     let delegated = false;
 

@@ -1,4 +1,4 @@
-import { Effect, Option, Semaphore } from 'effect';
+import { Effect, Option, Result, Schema, Semaphore } from 'effect';
 
 import { ArchiveCapacityError, ResponseCapacityError } from '../../server/comparison/evidence/errors';
 import type { ArchiveAdmission } from '../../server/comparison/evidence/services';
@@ -15,36 +15,38 @@ type ResponseCapacityFailure = InstanceType<typeof ResponseCapacityError>;
 
 type AdmissionOperation = 'archive' | 'collection' | 'request';
 
+const isAdmissionLimit = Schema.is(Schema.Int.check(Schema.isGreaterThan(0)));
+
 /** Runs work through one isolate-scoped, reject-fast semaphore. */
 class BoundedAdmission<Failure> {
-  readonly #semaphore: Semaphore.Semaphore;
+  readonly #take: <A, E, R>(effect: Effect.Effect<A, E, R>) => Effect.Effect<Option.Option<A>, E, R>;
+  readonly #refusal: Effect.Effect<never, Failure>;
+
+  readonly #complete = <A>(value: Option.Option<A>): Effect.Effect<A, Failure> =>
+    Option.isSome(value) ? Effect.succeed(value.value) : this.#refusal;
 
   constructor(
-    private readonly limit: number,
+    limit: number,
     private readonly capacityError: () => Failure,
     label: string,
     private readonly operation: AdmissionOperation,
   ) {
-    if (!Number.isSafeInteger(limit) || limit < 1) throw new RangeError(`${label} admission limit must be positive`);
-    this.#semaphore = Semaphore.makeUnsafe(limit);
+    Result.liftPredicate(
+      isAdmissionLimit,
+      () => new RangeError(`${label} admission limit must be positive`),
+    )(limit).pipe(Result.getOrThrow);
+    this.#take = Semaphore.makeUnsafe(limit).withPermitsIfAvailable(1);
+    // Reuse owner-scoped operators, but construct a fresh capacity error only when work is refused.
+    this.#refusal = Effect.suspend(() =>
+      Effect.logInfo('evidence.admission.refused').pipe(
+        Effect.annotateLogs({ operation: this.operation, outcome: 'failure', reason: 'capacity' }),
+        Effect.andThen(Effect.fail(this.capacityError())),
+      ),
+    );
   }
 
   withPermit<A, E, R>(effect: Effect.Effect<A, E, R>): Effect.Effect<A, E | Failure, R> {
-    return this.#semaphore
-      .withPermitsIfAvailable(1)(effect)
-      .pipe(
-        Effect.flatMap(
-          Option.match({
-            // Refusal is decided here, so this is the single emission point for `evidence.admission.refused`.
-            onNone: () =>
-              Effect.logInfo('evidence.admission.refused').pipe(
-                Effect.annotateLogs({ operation: this.operation, outcome: 'failure', reason: 'capacity' }),
-                Effect.andThen(Effect.fail(this.capacityError())),
-              ),
-            onSome: Effect.succeed,
-          }),
-        ),
-      );
+    return Effect.flatMap(this.#take(effect), this.#complete);
   }
 }
 

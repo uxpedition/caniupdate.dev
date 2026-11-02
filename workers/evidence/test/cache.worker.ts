@@ -7,6 +7,7 @@ import { SqlEvidenceCache } from '../store';
 import {
   type CacheFixtureCoalesced,
   type CacheFixtureCommand,
+  type CacheFixtureCompletion,
   CacheFixtureCommandSchema,
   type CacheFixtureError,
   type CacheFixtureOutcome,
@@ -38,6 +39,7 @@ type FixtureResult =
   | string
   | undefined
   | CacheFixtureCoalesced
+  | CacheFixtureCompletion
   | SelfReferentialProbe;
 
 type FixtureEnvelope =
@@ -171,12 +173,84 @@ export class EvidenceCacheFixture extends DurableObject {
     return this.cache;
   }
 
+  private async nativeCompletion(
+    stage: Extract<CacheFixtureCommand, { operation: 'native-completion' }>['stage'],
+  ): Promise<CacheFixtureCompletion> {
+    const events: string[] = [];
+    const reason = new Error('Native value completion failed');
+    const value = { kind: 'loaded' };
+    const fulfilled = Promise.resolve(value);
+    let reads = 0;
+    let exposed = value;
+
+    const install = (candidate: { kind: string }) =>
+      Object.defineProperty(candidate, 'then', {
+        configurable: true,
+        get() {
+          events.push('value:then');
+          reads += 1;
+
+          if (stage === 'opaque' || stage === 'hit' || reads === (stage === 'after-populate' ? 2 : 3)) throw reason;
+
+          return undefined;
+        },
+      });
+
+    if (stage !== 'hit') install(value);
+
+    if (stage === 'hit')
+      await this.cacheClient.load(stage, () => Promise.resolve(value), {
+        ttlMs: null,
+        cacheable: () => true,
+        isValid: (candidate): candidate is typeof value => candidate === value,
+      });
+
+    const pending = this.cacheClient.load(stage, () => fulfilled, {
+      ttlMs: null,
+      cacheable(candidate) {
+        events.push('cacheable');
+
+        if (stage === 'opaque') Reflect.deleteProperty(candidate, 'then');
+
+        return false;
+      },
+      isValid(candidate): candidate is typeof value {
+        if (!Schema.is(Schema.Struct({ kind: Schema.String }))(candidate)) return false;
+        exposed = candidate;
+        install(candidate);
+
+        return true;
+      },
+    });
+
+    events.push('caller:returned');
+
+    if (stage === 'hit') Reflect.deleteProperty(exposed, 'then');
+
+    const result = await pending.then(
+      (candidate) => ({ ok: true as const, value: candidate.kind, sameReference: candidate === value }),
+      (cause) => ({ ok: false as const, originalErrorIdentity: cause === reason }),
+    );
+
+    if (stage === 'hit') return { events, result };
+
+    const retry = await this.cacheClient.load(stage, () => Promise.resolve('retry'), {
+      ttlMs: null,
+      cacheable: () => false,
+      isValid: (candidate): candidate is string => isScalarString(candidate),
+    });
+
+    return { events, result, retry };
+  }
+
   private async execute(command: CacheFixtureCommand): Promise<FixtureResult> {
     switch (command.operation) {
       case 'initialize':
         void this.cacheClient;
 
         return { initialized: true };
+      case 'native-completion':
+        return await this.nativeCompletion(command.stage);
       case 'load': {
         const options: ComparisonEvidenceCacheOptions<string> = {
           ttlMs: command.ttlMs,
@@ -189,10 +263,24 @@ export class EvidenceCacheFixture extends DurableObject {
 
         return await this.cacheClient.load(
           command.key,
-          async () => {
+          (): Promise<string> => {
             this.loaderCalls += 1;
 
-            return command.value;
+            if (command.loaderFailure === 'sync') throw new Error('Fixture loader failed');
+
+            if (command.loaderFailure === 'rejected') return Promise.reject(new Error('Fixture loader failed'));
+
+            const promise = Promise.resolve(command.value);
+
+            if (command.nativeThenFailure === true) {
+              Object.defineProperty(promise, 'then', {
+                get() {
+                  throw new Error('Native Promise then accessor must not be read');
+                },
+              });
+            }
+
+            return promise;
           },
           options,
         );

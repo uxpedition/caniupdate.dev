@@ -1,9 +1,20 @@
-import { Effect } from 'effect';
+import {
+  Boolean as Bool,
+  Effect,
+  Equal,
+  Iterable,
+  Match,
+  MutableHashMap,
+  Number as Num,
+  Option,
+  String as Str,
+} from 'effect';
+import { constUndefined, constVoid } from 'effect/Function';
 
 import type { NuxtApp } from '#app';
 import { defineNuxtPlugin } from '#imports';
 import { createTelemetryRuntime } from '#shared/telemetry/telemetry';
-import type { TelemetryRuntime } from '#shared/telemetry/telemetry';
+import type { TelemetryRuntime, TelemetryRuntimeOptions } from '#shared/telemetry/telemetry';
 import { decodeTelemetryRuntimeConfig } from '#shared/telemetry/telemetryConfig.defs';
 
 import { initializeFaroErrors } from '../utils/faroErrors';
@@ -12,11 +23,29 @@ import { createTelemetryErrorHooks } from '../utils/telemetryErrorHooks';
 
 const TELEMETRY_CONFIG_TIMEOUT_MS = 1_000;
 
+const runtimeLog = Match.type<'runtime.error' | 'runtime.warning'>().pipe(
+  Match.when('runtime.error', (body) => Effect.logError(body)),
+  Match.orElse((body) => Effect.logWarning(body)),
+);
+
+const stripEndpointSlash = Str.replace(/\/$/, '');
+
+// The browser's WHATWG URL parser owns root-relative resolution against its actual page origin.
+const browserEndpoint = Match.type<boolean>().pipe(
+  Match.when(true, () => stripEndpointSlash(new URL('/api/telemetry', window.location.origin).toString())),
+  Match.orElse(constUndefined),
+);
+
+const acceptedResponse = Option.liftPredicate((response: Response) => response.ok);
+
+// Fetch/AbortController own this deadline. Keep both native awaits, response receiver, and finally cleanup:
+// an Effect Promise bridge would move the config and fallback settlement phases.
 const readTelemetryEnabled = async (): Promise<boolean> => {
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), TELEMETRY_CONFIG_TIMEOUT_MS);
 
   try {
+    // Retain the same native origin-relative URL resolution as the export endpoint.
     const response = await fetch(new URL('/api/telemetry/config', window.location.origin), {
       method: 'GET',
       cache: 'no-store',
@@ -25,9 +54,11 @@ const readTelemetryEnabled = async (): Promise<boolean> => {
       signal: controller.signal,
     });
 
-    if (!response.ok) return false;
+    const accepted = acceptedResponse(response);
 
-    return decodeTelemetryRuntimeConfig(await response.json()).enabled;
+    if (Option.isNone(accepted)) return false;
+
+    return decodeTelemetryRuntimeConfig(await accepted.value.json()).enabled;
   } catch {
     return false;
   } finally {
@@ -46,8 +77,19 @@ type TelemetryPluginState = {
   disposed: boolean;
 };
 
+const initializedTelemetryState = Option.liftPredicate(
+  (state: TelemetryPluginState): state is TelemetryPluginState & { telemetry: TelemetryRuntime } =>
+    state.telemetry !== undefined,
+);
+
+const releaseHotState = (state: TelemetryPluginState): void => {
+  state.generation = Num.increment(state.generation);
+  state.unregisterHooks?.();
+  state.unregisterHooks = undefined;
+};
+
 // Only this plugin's key is typed; other platform HMR data is left untouched because it is never read or replaced.
-type TelemetryHotData = { telemetryClientApps?: Map<NuxtApp, TelemetryPluginState> };
+type TelemetryHotData = { telemetryClientApps?: MutableHashMap.MutableHashMap<NuxtApp, TelemetryPluginState> };
 
 type TelemetryHotModule = {
   readonly data: TelemetryHotData;
@@ -56,25 +98,32 @@ type TelemetryHotModule = {
 
 const hot: TelemetryHotModule | undefined = import.meta.hot;
 
-const telemetryClientApps = hot?.data.telemetryClientApps ?? new Map<NuxtApp, TelemetryPluginState>();
+// Vite carries the same opaque registry across replacements; the app owns its Effect representation.
+const telemetryClientApps = Option.getOrElse(
+  Option.fromNullishOr(hot?.data.telemetryClientApps),
+  MutableHashMap.empty<NuxtApp, TelemetryPluginState>,
+);
 
-if (hot !== undefined) hot.data.telemetryClientApps = telemetryClientApps;
+Option.match(Option.fromUndefinedOr(hot), {
+  onNone: () => undefined,
+  onSome: (module) => {
+    module.data.telemetryClientApps = telemetryClientApps;
+  },
+});
 
 hot?.dispose(() => {
-  for (const state of telemetryClientApps.values()) {
-    state.generation += 1;
-    state.unregisterHooks?.();
-    state.unregisterHooks = undefined;
-  }
+  Iterable.forEach(MutableHashMap.values(telemetryClientApps), releaseHotState);
 });
 
 const initializeTelemetry = async (): Promise<TelemetryRuntime> => {
-  const endpoint = (await readTelemetryEnabled())
-    ? new URL('/api/telemetry', window.location.origin).toString().replace(/\/$/, '')
-    : undefined;
+  const endpoint = browserEndpoint(await readTelemetryEnabled());
 
   const serviceOptions = { serviceName: 'can-i-update-browser' };
-  const runtimeOptions = endpoint === undefined ? serviceOptions : { ...serviceOptions, endpoint };
+
+  const runtimeOptions = Option.match(Option.fromUndefinedOr(endpoint), {
+    onNone: (): TelemetryRuntimeOptions => serviceOptions,
+    onSome: (endpoint): TelemetryRuntimeOptions => ({ ...serviceOptions, endpoint }),
+  });
 
   let telemetry = createTelemetryRuntime(runtimeOptions);
 
@@ -90,20 +139,35 @@ const initializeTelemetry = async (): Promise<TelemetryRuntime> => {
 };
 
 const ensureTelemetry = async (state: TelemetryPluginState): Promise<TelemetryRuntime> => {
-  if (state.telemetry !== undefined) return state.telemetry;
-  const initialization = (state.initialization ??= initializeTelemetry());
+  // Option owns ready-state admission; native return/await keep the original Promise settlement phases.
+  const ready = initializedTelemetryState(state);
+
+  if (Option.isSome(ready)) return ready.value.telemetry;
+
+  const initialization = Option.getOrElse(
+    Option.fromNullishOr(state.initialization),
+    () => (state.initialization = initializeTelemetry()),
+  );
 
   try {
     const telemetry = await initialization;
 
-    if (!state.disposed) {
-      state.telemetry = telemetry;
-      state.initialization = undefined;
-    }
+    Bool.match(state.disposed, {
+      onFalse: () => {
+        state.telemetry = telemetry;
+        state.initialization = undefined;
+      },
+      onTrue: constVoid,
+    });
 
     return telemetry;
   } catch {
-    if (state.initialization === initialization) state.initialization = undefined;
+    Bool.match(state.initialization === initialization, {
+      onTrue: () => {
+        state.initialization = undefined;
+      },
+      onFalse: constVoid,
+    });
     throw new Error('Telemetry runtime initialization failed');
   }
 };
@@ -113,12 +177,34 @@ const logSafeConsoleFallback = (
   attributes: Record<string, string>,
 ): void => {
   try {
-    if (body === 'runtime.error') console.error(body, attributes);
-    else console.warn(body, attributes);
+    Match.value(body).pipe(
+      Match.when('runtime.error', () => console.error(body, attributes)),
+      Match.orElse(() => console.warn(body, attributes)),
+    );
   } catch {
     // Console diagnostics must not alter application error handling.
   }
 };
+
+const reportRuntimeError = (
+  state: TelemetryPluginState,
+  body: 'runtime.error' | 'runtime.warning',
+  attributes: Record<string, string>,
+): void =>
+  Option.match(Option.fromUndefinedOr(state.telemetry), {
+    onNone: () => logSafeConsoleFallback(body, attributes),
+    onSome: (telemetry) => {
+      const program = runtimeLog(body);
+
+      try {
+        void telemetry.runPromise(program.pipe(Effect.annotateLogs(attributes))).catch(() => {
+          logSafeConsoleFallback(body, attributes);
+        });
+      } catch {
+        logSafeConsoleFallback(body, attributes);
+      }
+    },
+  });
 
 const reportTelemetryError = (
   state: TelemetryPluginState,
@@ -127,37 +213,37 @@ const reportTelemetryError = (
   source: 'vue' | 'app' | 'chunk',
   error: Error | undefined,
 ): void => {
-  if (error !== undefined && source !== 'chunk') {
-    try {
-      if (state.errorCapture?.captureError(error, { source }) === true) return;
-    } catch {
-      // Fall through to the sanitized Effect log if Faro cannot accept this Error.
-    }
-  }
+  const captured = Option.match(Option.fromUndefinedOr(error), {
+    onNone: () => false,
+    onSome: (error) =>
+      Match.value(source).pipe(
+        Match.when('chunk', () => false),
+        Match.orElse((source) => {
+          try {
+            return state.errorCapture?.captureError(error, { source }) === true;
+          } catch {
+            return false;
+          }
+        }),
+      ),
+  });
 
-  const telemetry = state.telemetry;
-
-  if (telemetry === undefined) {
-    logSafeConsoleFallback(body, attributes);
-
-    return;
-  }
-
-  const program = body === 'runtime.error' ? Effect.logError(body) : Effect.logWarning(body);
-
-  try {
-    void telemetry.runPromise(program.pipe(Effect.annotateLogs(attributes))).catch(() => {
-      logSafeConsoleFallback(body, attributes);
-    });
-  } catch {
-    logSafeConsoleFallback(body, attributes);
-  }
+  Bool.match(captured, {
+    onTrue: constVoid,
+    onFalse: () => reportRuntimeError(state, body, attributes),
+  });
 };
 
-const cleanupTelemetry = (nuxtApp: NuxtApp, state: TelemetryPluginState): void => {
-  if (state.disposed) return;
+// Native mutations, hook unregisters and SDK calls preserve Nuxt's synchronous teardown order.
+const cleanupTelemetry = (nuxtApp: NuxtApp, state: TelemetryPluginState): void =>
+  Bool.match(state.disposed, {
+    onTrue: constVoid,
+    onFalse: () => releaseTelemetry(nuxtApp, state),
+  });
+
+const releaseTelemetry = (nuxtApp: NuxtApp, state: TelemetryPluginState): void => {
   state.disposed = true;
-  state.generation += 1;
+  state.generation = Num.increment(state.generation);
   state.unregisterHooks?.();
   state.unregisterHooks = undefined;
 
@@ -173,32 +259,51 @@ const cleanupTelemetry = (nuxtApp: NuxtApp, state: TelemetryPluginState): void =
   const initialization = state.initialization;
   state.telemetry = undefined;
   state.initialization = undefined;
-  telemetryClientApps.delete(nuxtApp);
+  MutableHashMap.remove(telemetryClientApps, nuxtApp);
 
-  if (telemetry !== undefined) void telemetry.dispose().catch(() => undefined);
-  else if (initialization !== undefined)
-    void initialization.then((runtime) => runtime.dispose()).catch(() => undefined);
+  Option.match(Option.fromUndefinedOr(telemetry), {
+    onSome: (runtime) => {
+      void runtime.dispose().catch(() => undefined);
+    },
+    onNone: () =>
+      Option.match(Option.fromUndefinedOr(initialization), {
+        onNone: () => undefined,
+        onSome: (pending) => {
+          void pending.then((runtime) => runtime.dispose()).catch(() => undefined);
+        },
+      }),
+  });
 };
 
 const createPluginState = (nuxtApp: NuxtApp): TelemetryPluginState => {
-  const existing = telemetryClientApps.get(nuxtApp);
+  // Nuxt's mutable, cyclic app is an opaque identity. Structural hashing would read injected getters and
+  // change its removal bucket after provision/mounting; the weak reference marker leaves the app unchanged.
+  Equal.byReferenceUnsafe(nuxtApp);
 
-  if (existing !== undefined) return existing;
+  return Option.getOrElse(MutableHashMap.get(telemetryClientApps, nuxtApp), () => {
+    const state: TelemetryPluginState = {
+      telemetry: undefined,
+      initialization: undefined,
+      errorCapture: undefined,
+      unregisterHooks: undefined,
+      appTeardownRegistered: false,
+      teardown: undefined,
+      generation: 0,
+      disposed: false,
+    };
 
-  const state: TelemetryPluginState = {
-    telemetry: undefined,
-    initialization: undefined,
-    errorCapture: undefined,
-    unregisterHooks: undefined,
-    appTeardownRegistered: false,
-    teardown: undefined,
-    generation: 0,
-    disposed: false,
-  };
+    MutableHashMap.set(telemetryClientApps, nuxtApp, state);
 
-  telemetryClientApps.set(nuxtApp, state);
+    return state;
+  });
+};
 
-  return state;
+const unregisterHook = (unhook: () => void): void => {
+  try {
+    unhook();
+  } catch {
+    // A stale hook must not interfere with app or HMR teardown.
+  }
 };
 
 const registerErrorHooks = (nuxtApp: NuxtApp, state: TelemetryPluginState): void => {
@@ -214,39 +319,37 @@ const registerErrorHooks = (nuxtApp: NuxtApp, state: TelemetryPluginState): void
     nuxtApp.hook('app:chunkError', hooks['app:chunkError']),
   ];
 
-  state.unregisterHooks = () => {
-    for (const unhook of unregister) {
-      try {
-        unhook();
-      } catch {
-        // A stale hook must not interfere with app or HMR teardown.
-      }
-    }
-  };
+  state.unregisterHooks = () => Iterable.forEach(unregister, unregisterHook);
 };
 
 const ensureErrorCapture = (state: TelemetryPluginState): void => {
-  if (state.errorCapture !== undefined) return;
-
-  try {
-    state.errorCapture = initializeFaroErrors();
-  } catch {
-    logSafeConsoleFallback('runtime.warning', { 'error.source': 'browser' });
-  }
+  Bool.match(state.errorCapture === undefined, {
+    onTrue: () => {
+      try {
+        state.errorCapture = initializeFaroErrors();
+      } catch {
+        logSafeConsoleFallback('runtime.warning', { 'error.source': 'browser' });
+      }
+    },
+    onFalse: constVoid,
+  });
 };
 
 const wireAppTeardown = (nuxtApp: NuxtApp, state: TelemetryPluginState): void => {
-  if (!state.appTeardownRegistered) {
-    state.appTeardownRegistered = true;
-    nuxtApp.vueApp.onUnmount(() => state.teardown?.());
-  }
+  Bool.match(state.appTeardownRegistered, {
+    onFalse: () => {
+      state.appTeardownRegistered = true;
+      nuxtApp.vueApp.onUnmount(() => state.teardown?.());
+    },
+    onTrue: constVoid,
+  });
 
   state.teardown = () => cleanupTelemetry(nuxtApp, state);
 };
 
 const setupTelemetry = async (nuxtApp: NuxtApp): Promise<{ provide: { telemetry: TelemetryRuntime } }> => {
   const state = createPluginState(nuxtApp);
-  state.generation += 1;
+  state.generation = Num.increment(state.generation);
   const generation = state.generation;
   registerErrorHooks(nuxtApp, state);
   ensureErrorCapture(state);
@@ -254,13 +357,16 @@ const setupTelemetry = async (nuxtApp: NuxtApp): Promise<{ provide: { telemetry:
 
   const telemetry = await ensureTelemetry(state);
 
-  if (state.generation !== generation || state.disposed) return { provide: { telemetry } };
-
-  try {
-    state.errorCapture?.attachRuntime(telemetry);
-  } catch {
-    logSafeConsoleFallback('runtime.warning', { 'error.source': 'browser' });
-  }
+  Bool.match(state.generation !== generation || state.disposed, {
+    onTrue: constVoid,
+    onFalse: () => {
+      try {
+        state.errorCapture?.attachRuntime(telemetry);
+      } catch {
+        logSafeConsoleFallback('runtime.warning', { 'error.source': 'browser' });
+      }
+    },
+  });
 
   return { provide: { telemetry } };
 };

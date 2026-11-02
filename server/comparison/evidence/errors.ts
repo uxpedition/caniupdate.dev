@@ -1,4 +1,4 @@
-import { Data, Predicate } from 'effect';
+import { Data, Match, pipe, Predicate } from 'effect';
 
 import { RegistryRequestError } from '../../httpDependencies/npm/errors';
 
@@ -37,20 +37,47 @@ export type PackageEvidenceFailure =
   | InstanceType<typeof ArchiveCapacityError>
   | InstanceType<typeof ResponseCapacityError>;
 
-export const isPackageEvidenceFailure = (cause: unknown): cause is PackageEvidenceFailure =>
-  cause instanceof RegistryRequestError ||
-  cause instanceof EvidenceCacheError ||
-  cause instanceof EvidenceCollectionError ||
-  cause instanceof EvidenceStorageError ||
-  cause instanceof EvidenceStorageCorruptionError ||
-  cause instanceof ArchiveCapacityError ||
+// Admission is instance-based, not tag-based: raw records with counterfeit tags must still be wrapped.
+// Keep the native identity checks narrow and compose their original short-circuit order below.
+const isRegistryFailure = (cause: unknown): cause is InstanceType<typeof RegistryRequestError> =>
+  cause instanceof RegistryRequestError;
+
+const isCacheFailure = (cause: unknown): cause is InstanceType<typeof EvidenceCacheError> =>
+  cause instanceof EvidenceCacheError;
+
+const isCollectionFailure = (cause: unknown): cause is InstanceType<typeof EvidenceCollectionError> =>
+  cause instanceof EvidenceCollectionError;
+
+const isStorageError = (cause: unknown): cause is InstanceType<typeof EvidenceStorageError> =>
+  cause instanceof EvidenceStorageError;
+
+const isStorageCorruption = (cause: unknown): cause is InstanceType<typeof EvidenceStorageCorruptionError> =>
+  cause instanceof EvidenceStorageCorruptionError;
+
+const isArchiveCapacity = (cause: unknown): cause is InstanceType<typeof ArchiveCapacityError> =>
+  cause instanceof ArchiveCapacityError;
+
+const isResponseCapacity = (cause: unknown): cause is InstanceType<typeof ResponseCapacityError> =>
   cause instanceof ResponseCapacityError;
 
-export const toPackageEvidenceFailure = (cause: unknown): PackageEvidenceFailure =>
-  isPackageEvidenceFailure(cause) ? cause : new EvidenceCollectionError({ cause });
+export const isPackageEvidenceFailure: (cause: unknown) => cause is PackageEvidenceFailure = pipe(
+  Predicate.or(isRegistryFailure, isCacheFailure),
+  Predicate.or(isCollectionFailure),
+  Predicate.or(isStorageError),
+  Predicate.or(isStorageCorruption),
+  Predicate.or(isArchiveCapacity),
+  Predicate.or(isResponseCapacity),
+);
 
-export const toEvidenceCacheFailure = (cause: unknown): PackageEvidenceFailure =>
-  isPackageEvidenceFailure(cause) ? cause : new EvidenceCacheError({ cause });
+export const toPackageEvidenceFailure: (cause: unknown) => PackageEvidenceFailure = Match.type<unknown>().pipe(
+  Match.when(isPackageEvidenceFailure, (cause) => cause),
+  Match.orElse((cause) => new EvidenceCollectionError({ cause })),
+);
+
+export const toEvidenceCacheFailure: (cause: unknown) => PackageEvidenceFailure = Match.type<unknown>().pipe(
+  Match.when(isPackageEvidenceFailure, (cause) => cause),
+  Match.orElse((cause) => new EvidenceCacheError({ cause })),
+);
 
 export type EvidenceStorageFailure =
   | InstanceType<typeof EvidenceStorageError>
@@ -83,18 +110,18 @@ const storageDiagnostics = {
   serialize: { operation: 'serialize', reason: 'storage-serialize' },
 } as const satisfies Record<InstanceType<typeof EvidenceStorageError>['operation'], EvidenceStorageDiagnostic>;
 
-export const evidenceStorageDiagnostic = (error: EvidenceStorageFailure): EvidenceStorageDiagnostic =>
-  Predicate.isTagged(error, 'EvidenceStorageCorruptionError')
-    ? { operation: 'read', reason: 'storage-corrupt' }
-    : storageDiagnostics[error.operation];
+export const evidenceStorageDiagnostic: (error: EvidenceStorageFailure) => EvidenceStorageDiagnostic =
+  Match.type<EvidenceStorageFailure>().pipe(
+    Match.when(
+      (error) => Predicate.isTagged(error, 'EvidenceStorageCorruptionError'),
+      (): EvidenceStorageDiagnostic => ({ operation: 'read', reason: 'storage-corrupt' }),
+    ),
+    Match.orElse((error) => storageDiagnostics[error.operation]),
+  );
 
-export const evidenceFailureReason = (cause: unknown): EvidenceFailureReason => {
-  if (cause instanceof ArchiveCapacityError || cause instanceof ResponseCapacityError) return 'capacity';
-
-  if (cause instanceof EvidenceStorageError || cause instanceof EvidenceStorageCorruptionError)
-    return evidenceStorageDiagnostic(cause).reason;
-
-  if (cause instanceof RegistryRequestError) return 'upstream';
-
-  return 'unexpected';
-};
+export const evidenceFailureReason: (cause: unknown) => EvidenceFailureReason = Match.type<unknown>().pipe(
+  Match.when(Predicate.or(isArchiveCapacity, isResponseCapacity), () => 'capacity' as const),
+  Match.when(Predicate.or(isStorageError, isStorageCorruption), (cause) => evidenceStorageDiagnostic(cause).reason),
+  Match.when(isRegistryFailure, () => 'upstream' as const),
+  Match.orElse(() => 'unexpected' as const),
+);

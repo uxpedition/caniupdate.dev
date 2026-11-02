@@ -1,20 +1,11 @@
 <script setup lang="ts">
-import { Schema } from 'effect';
+import { Boolean as Bool, Number as Num, Option, Predicate } from 'effect';
 import { nextTick, onBeforeUnmount, onMounted, ref } from 'vue';
-import {
-  isNavigationFailure,
-  NavigationFailureType,
-  type NavigationFailure,
-  type RouteLocationNormalized,
-  type RouteLocationRaw,
-} from 'vue-router';
+import type { RouteLocationNormalized } from 'vue-router';
 
 import { navigateTo, useNuxtApp, useRouter } from '#imports';
 import { rateLimitMessage } from '#shared/request/rateLimit.defs';
-import {
-  comparisonTelemetryAttributes,
-  type ComparisonTelemetryAttributes,
-} from '#shared/telemetry/telemetryComparison';
+import { comparisonTelemetryAttributes } from '#shared/telemetry/telemetryComparison';
 import Button from '~/components/element/Button.vue';
 import Combobox from '~/components/form/Combobox.vue';
 import Select from '~/components/form/Select.vue';
@@ -22,10 +13,19 @@ import {
   comparisonPath,
   resetComparisonFormDraft,
   type ComparisonFormRelocation,
-  type FormBounds,
 } from '~/composables/comparisonFormState';
-import { reportComparisonNavigation, type ComparisonNavigationOutcome } from '~/composables/flowTelemetry';
+import { reportComparisonNavigation } from '~/composables/flowTelemetry';
 import { useComparisonForm } from '~/composables/useComparisonForm';
+
+import {
+  formBounds,
+  isComparisonParams,
+  isTransformTransition,
+  motionAllowed,
+  navigationOutcome,
+  relocationTransform,
+  type ComparisonSubmission,
+} from './comparisonFormWorkflow';
 
 const props = defineProps<{ variant: 'home' | 'header' }>();
 
@@ -66,112 +66,107 @@ let animationTimer: number | undefined;
 
 let removeFormNavigationGuard: (() => void) | undefined;
 
+// DOM methods retain their receiver and order; Vue owns handles, with no new runtime or catch boundary.
 const clearFormAnimation = () => {
-  const element = formElement.value;
-
-  if (element !== null) {
-    element.removeEventListener('transitionend', finishFormAnimation);
-    element.classList.remove('comparison-form--moving');
-    element.style.removeProperty('transition');
-    element.style.removeProperty('transform');
-    element.style.removeProperty('transform-origin');
-    element.style.removeProperty('will-change');
-  }
-
-  if (animationFrame !== undefined) {
-    window.cancelAnimationFrame(animationFrame);
-    animationFrame = undefined;
-  }
-
-  if (animationTimer !== undefined) {
-    window.clearTimeout(animationTimer);
-    animationTimer = undefined;
-  }
+  Option.match(Option.fromNullOr(formElement.value), {
+    onNone: () => undefined,
+    onSome: (element) => {
+      element.removeEventListener('transitionend', onFormTransition);
+      element.classList.remove('comparison-form--moving');
+      element.style.removeProperty('transition');
+      element.style.removeProperty('transform');
+      element.style.removeProperty('transform-origin');
+      element.style.removeProperty('will-change');
+    },
+  });
+  Option.match(Option.fromUndefinedOr(animationFrame), {
+    onNone: () => undefined,
+    onSome: (frame) => {
+      window.cancelAnimationFrame(frame);
+      animationFrame = undefined;
+    },
+  });
+  Option.match(Option.fromUndefinedOr(animationTimer), {
+    onNone: () => undefined,
+    onSome: (timer) => {
+      window.clearTimeout(timer);
+      animationTimer = undefined;
+    },
+  });
 };
 
-const finishFormAnimation = (event: TransitionEvent) => {
-  if (event.propertyName === 'transform' && event.target === formElement.value) {
-    clearFormAnimation();
-  }
-};
+const matchesFormTransform = Predicate.and(isTransformTransition, (event) => event.target === formElement.value);
 
-interface ComparisonSubmission {
-  id: number;
-  targetPath: string;
-  source: FormBounds | null;
-  identity: ComparisonTelemetryAttributes;
-}
+const finishFormAnimation = Bool.match({ onTrue: clearFormAnimation, onFalse: () => undefined });
 
-const getFormBounds = (): FormBounds | null => {
-  const rect = formElement.value?.getBoundingClientRect();
+const onFormTransition = (event: TransitionEvent) => finishFormAnimation(matchesFormTransform(event));
 
-  return rect === undefined ? null : { top: rect.top, left: rect.left, width: rect.width, height: rect.height };
-};
+const getFormBounds = () => formBounds(formElement.value?.getBoundingClientRect());
 
-const createSubmission = (): ComparisonSubmission | null => {
-  if (!canCompare.value || isSubmitting.value) {
-    return null;
-  }
+const readyToSubmit = Option.liftPredicate(
+  Predicate.and(
+    () => canCompare.value,
+    () => !isSubmitting.value,
+  ),
+);
 
-  const packageName = draft.value.selectedPackage;
-  const fromVersion = selectedFromVersion.value;
-  const toVersion = selectedToVersion.value;
+const createSubmission = (): ComparisonSubmission | null =>
+  Option.gen(function* () {
+    yield* readyToSubmit(undefined);
 
-  if (packageName === null || fromVersion === null || toVersion === null) {
-    return null;
-  }
+    // Preserve getter order: capture all three before validating nulls.
+    const packageName = draft.value.selectedPackage;
 
-  return {
-    id: ++relocationSequence.value,
-    targetPath: comparisonPath({ packageName, fromVersion, toVersion }),
-    source: props.variant === 'home' ? getFormBounds() : null,
-    identity:
-      packageMetadata.value?.name === packageName
-        ? comparisonTelemetryAttributes({ packageName, from: fromVersion, to: toVersion })
-        : {},
-  };
-};
+    const fromVersion = selectedFromVersion.value;
 
-const clearRelocation = (submissionId: number) => {
-  if (relocation.value?.id === submissionId) {
-    relocation.value = null;
-  }
-};
+    const toVersion = selectedToVersion.value;
 
-const storeRelocation = ({ id, targetPath, source }: ComparisonSubmission) => {
-  if (source !== null) {
-    relocation.value = { id, targetPath, source };
-  }
-};
+    const selectedPackage = yield* Option.fromNullOr(packageName);
 
-const completeSubmission = ({ id, targetPath }: ComparisonSubmission) => {
-  if (router.currentRoute.value.path !== targetPath) {
-    clearRelocation(id);
+    const selectedFrom = yield* Option.fromNullOr(fromVersion);
 
-    return;
-  }
+    const selectedTo = yield* Option.fromNullOr(toVersion);
 
-  resetComparisonFormDraft(draft.value);
-};
+    return {
+      id: (relocationSequence.value = Num.increment(relocationSequence.value)),
+      targetPath: comparisonPath({ packageName: selectedPackage, fromVersion: selectedFrom, toVersion: selectedTo }),
+      source: Bool.match(props.variant === 'home', { onTrue: getFormBounds, onFalse: () => null }),
+      identity: Bool.match(packageMetadata.value?.name === selectedPackage, {
+        onTrue: () =>
+          comparisonTelemetryAttributes({ packageName: selectedPackage, from: selectedFrom, to: selectedTo }),
+        onFalse: () => ({}),
+      }),
+    };
+  }).pipe(Option.getOrNull);
 
-/** `navigateTo` resolves with the router's result: undefined on success, a NavigationFailure otherwise. */
-const navigationOutcome = (
-  navigation: void | false | NavigationFailure | RouteLocationRaw,
-): ComparisonNavigationOutcome => {
-  if (isNavigationFailure(navigation, NavigationFailureType.cancelled)) {
-    return { outcome: 'cancelled', reason: 'cancelled' };
-  }
+const clearRelocation = (submissionId: number) =>
+  Option.match(Option.fromNullOr(relocation.value).pipe(Option.filter((pending) => pending.id === submissionId)), {
+    onNone: () => undefined,
+    onSome: () => {
+      relocation.value = null;
+    },
+  });
 
-  if (navigation === undefined || isNavigationFailure(navigation, NavigationFailureType.duplicated)) {
-    return { outcome: 'success' };
-  }
+const storeRelocation = ({ id, targetPath, source }: ComparisonSubmission) =>
+  Option.match(Option.fromNullOr(source), {
+    onNone: () => undefined,
+    onSome: (bounds) => {
+      relocation.value = { id, targetPath, source: bounds };
+    },
+  });
 
-  return { outcome: 'failure', reason: 'navigation' };
-};
+const completeSubmission = ({ id, targetPath }: ComparisonSubmission) =>
+  Bool.match(router.currentRoute.value.path === targetPath, {
+    onTrue: () => resetComparisonFormDraft(draft.value),
+    onFalse: () => clearRelocation(id),
+  });
 
+// Nuxt navigateTo reads context synchronously (composables/router.js:104–183). Keep its single native await
+// and original catch: an Effect promise runtime would change callback phases and could wrap thrown identity.
 const navigateSubmission = async (submission: ComparisonSubmission) => {
   try {
     const navigation = await navigateTo(submission.targetPath);
+
     completeSubmission(submission);
     reportComparisonNavigation(telemetry, navigationOutcome(navigation), submission.identity);
   } catch (cause) {
@@ -181,20 +176,29 @@ const navigateSubmission = async (submission: ComparisonSubmission) => {
   }
 };
 
-const submit = async () => {
-  if (isSubmitting.value) {
-    reportComparisonNavigation(telemetry, { outcome: 'ignored' });
-
-    return;
-  }
-
-  const submission = createSubmission();
-
-  if (submission === null) {
+const submitWhenReady = Option.match({
+  onNone: (): ComparisonSubmission | null => {
     reportComparisonNavigation(telemetry, { outcome: 'failure', reason: 'invalid-input' });
 
-    return;
-  }
+    return null;
+  },
+  onSome: (submission: ComparisonSubmission) => submission,
+});
+
+const submitDecision = Bool.match({
+  onTrue: (): ComparisonSubmission | null => {
+    reportComparisonNavigation(telemetry, { outcome: 'ignored' });
+
+    return null;
+  },
+  onFalse: () => submitWhenReady(Option.fromNullOr(createSubmission())),
+});
+
+const submit = async () => {
+  const submission = submitDecision(isSubmitting.value);
+
+  // Narrow the computed decision at the native async boundary; URI/DOM/state failures stay outside the try.
+  if (submission === null) return;
 
   isSubmitting.value = true;
   storeRelocation(submission);
@@ -206,32 +210,18 @@ const submit = async () => {
   }
 };
 
-const takePendingRelocation = (): ComparisonFormRelocation | null => {
-  const pending = relocation.value;
-
-  if (pending === null) {
-    return null;
-  }
-
+const consumeRelocation = Option.map((pending: ComparisonFormRelocation) => {
   clearRelocation(pending.id);
 
-  return pending.targetPath === router.currentRoute.value.path ? pending : null;
-};
+  return pending;
+});
 
-const createRelocationTransform = (element: HTMLFormElement, source: FormBounds): string | null => {
-  const destination = element.getBoundingClientRect();
+const relocationForCurrentPath = Option.filter(
+  (pending: ComparisonFormRelocation) => pending.targetPath === router.currentRoute.value.path,
+);
 
-  if (destination.width === 0 || destination.height === 0) {
-    return null;
-  }
-
-  const translateX = source.left - destination.left;
-  const translateY = source.top - destination.top;
-  const scaleX = source.width / destination.width;
-  const scaleY = source.height / destination.height;
-
-  return `translate3d(${translateX}px, ${translateY}px, 0) scale(${scaleX}, ${scaleY})`;
-};
+const takePendingRelocation = () =>
+  Option.fromNullOr(relocation.value).pipe(consumeRelocation, relocationForCurrentPath);
 
 const startFormAnimation = (element: HTMLFormElement, transform: string) => {
   element.style.transition = 'none';
@@ -239,8 +229,7 @@ const startFormAnimation = (element: HTMLFormElement, transform: string) => {
   element.style.transform = transform;
   element.style.willChange = 'transform, opacity';
   element.getBoundingClientRect();
-  element.addEventListener('transitionend', finishFormAnimation);
-
+  element.addEventListener('transitionend', onFormTransition);
   animationFrame = window.requestAnimationFrame(() => {
     animationFrame = undefined;
     element.classList.add('comparison-form--moving');
@@ -250,52 +239,46 @@ const startFormAnimation = (element: HTMLFormElement, transform: string) => {
   animationTimer = window.setTimeout(clearFormAnimation, 400);
 };
 
-const startFormRelocation = (pending: ComparisonFormRelocation) => {
-  const element = formElement.value;
+const startFormRelocation = (pending: ComparisonFormRelocation) =>
+  Option.match(Option.fromNullOr(formElement.value).pipe(motionAllowed), {
+    onNone: () => undefined,
+    onSome: (element) => {
+      const source = pending.source;
 
-  if (element === null || window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
-    return;
-  }
+      return Option.match(Option.fromNullOr(relocationTransform(element.getBoundingClientRect(), source)), {
+        onNone: () => undefined,
+        onSome: (transform) => startFormAnimation(element, transform),
+      });
+    },
+  });
 
-  const transform = createRelocationTransform(element, pending.source);
+const startPendingRelocation = Option.match({ onNone: () => undefined, onSome: startFormRelocation });
 
-  if (transform !== null) {
-    startFormAnimation(element, transform);
-  }
-};
-
-const startPendingRelocation = () => {
-  const pending = takePendingRelocation();
-
-  if (pending !== null) {
-    startFormRelocation(pending);
-  }
-};
-
-const isComparisonParams = Schema.is(Schema.Struct({ packageName: Schema.String, versionPair: Schema.String }));
-
-const shouldCaptureFormRelocation = (to: RouteLocationNormalized, from: RouteLocationNormalized) => {
-  if (props.variant === 'home') {
-    return from.path === '/' && isComparisonParams(to.params) && relocation.value?.targetPath !== to.path;
-  }
-
-  return to.path === '/' && from.path !== '/';
-};
+const shouldCaptureFormRelocation = (to: RouteLocationNormalized, from: RouteLocationNormalized) =>
+  Bool.match(props.variant === 'home', {
+    onTrue: () => from.path === '/' && isComparisonParams(to.params) && relocation.value?.targetPath !== to.path,
+    onFalse: () => to.path === '/' && from.path !== '/',
+  });
 
 onMounted(() => {
   removeFormNavigationGuard = router.beforeEach((to, from) => {
-    if (!shouldCaptureFormRelocation(to, from)) {
-      return;
-    }
-
-    const source = getFormBounds();
-
-    if (source !== null) {
-      relocation.value = { id: ++relocationSequence.value, targetPath: to.path, source };
-    }
+    Bool.match(shouldCaptureFormRelocation(to, from), {
+      onFalse: () => undefined,
+      onTrue: () =>
+        Option.match(Option.fromNullOr(getFormBounds()), {
+          onNone: () => undefined,
+          onSome: (source) => {
+            relocation.value = {
+              id: (relocationSequence.value = Num.increment(relocationSequence.value)),
+              targetPath: to.path,
+              source,
+            };
+          },
+        }),
+    });
   });
-
-  void nextTick(startPendingRelocation);
+  // Vue nextTick, rather than an Effect scheduler, retains the mounted flush phase.
+  void nextTick(() => startPendingRelocation(takePendingRelocation()));
 });
 
 onBeforeUnmount(() => {

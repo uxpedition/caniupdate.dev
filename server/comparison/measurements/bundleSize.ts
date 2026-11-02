@@ -1,4 +1,4 @@
-import { Effect, Result } from 'effect';
+import { DateTime, Effect, Result } from 'effect';
 
 import type { PackageBundleSize } from '../../../shared/comparison/evidence/bundlephobia.defs';
 import { bundlephobiaSizeUrl, getBundlephobiaSize } from '../../httpDependencies/bundlephobia/client';
@@ -18,7 +18,7 @@ export const getVersionBundleSize = Effect.fn('Bundlephobia.getVersionBundleSize
     ...source,
     ...result.success,
     status: 'available',
-    retrievedAt: new Date().toISOString(),
+    retrievedAt: DateTime.formatIso(yield* DateTime.now),
   } satisfies PackageBundleSize;
 });
 

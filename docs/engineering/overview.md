@@ -17,6 +17,83 @@ This guide describes the current source code, not what is running in a deployed 
 
 The root `cloudflare.d.ts` declares runtime bindings: the connections a Worker can use to reach other services. Import modules directly; these folders do not add barrel exports (index files that re-export other modules) or change which runtime owns the work.
 
+Site URL validation, comparison identity, reviewed indexing eligibility and discovery output use synchronous
+Effect data utilities. Native URL APIs handle parsing and serialization; the shared site helpers own the
+acceptance and indexing decisions.
+
+Build metadata validation combines Effect schemas with typed success and failure results.
+A build supplies both a commit identifier and repository URL, or neither.
+Release receipts are decoded before their stable version is matched to the tag.
+Validation parses supplied values; it does not contact the repository.
+
+Canonical links, home-page metadata and footer labels are calculated in `app/utils/sitePresentation.ts`
+with synchronous Effect data utilities. Vue owns the reactive route reads and head registration.
+The helpers retain no output or reactive state.
+
+The [shared semver helpers](../../shared/comparison/package/compareSemver.ts) use synchronous Effect data utilities without starting a runtime. Comparisons accept surrounding whitespace and a lowercase `v` prefix. Direct registry-input detection does not trim and rejects that prefix. Invalid versions retain numeric locale ordering.
+
+Build metadata does not break precedence ties. Descending sorting parses each version once, preserves tied input order, and updates the caller's array. Form lower-bound predicates reuse the parsed minimum.
+
+Fixed operators, matchers, schema decoders and field-selection lists are reused within their owning
+modules. Version-search operators that depend on a term are created once for each search, and package-tag
+operators once for each release listing. Validation patterns do not carry search positions between calls.
+
+Reuse applies to operations and selection rules, not their results. Each projection still creates its own
+output object; errors and responses are created only when their failure path runs. Catalog maps and
+request-specific callbacks keep their existing input or reactive-state owner. These scopes do not add
+a cross-request cache.
+
+Registry metadata and search projections also use synchronous Effect data utilities. Metadata keeps the registry's
+version enumeration order for semver ties and uses the `latest` tag, not the highest version, for release warnings.
+A tag without a matching manifest leaves the latest release absent. Search preserves result order and duplicates,
+but returns only package identity, description, license, and publication date alongside the registry total and time.
+Missing optional text stays absent; declared empty text stays present. Package-name validation checks each unscoped
+segment for unchanged URL encoding, so scoped names are encoded only at request boundaries.
+
+Browser package search and metadata queries fetch unknown response data and decode it with the shared Effect
+schemas before Vue Query caches it or telemetry counts results. Invalid successful responses reject without
+exposing the payload or schema details. Transport failures keep their original rejection and query signal.
+Vue Query still owns cache keys, freshness, cancellation and retries; the cache holds decoded values, not
+Effect programs.
+
+Comparison row values, summaries and citation anchors use synchronous Effect data composition in
+`app/pages/[packageName]/`. Vue renders the returned values and owns disclosure state. Declarations do
+not depend on measurements or AI notes. The presentation contract includes locale sorting, export and
+type-mapping order, and native number and JSON formatting.
+
+Package-surface helpers beside the comparison components merge metadata, classify ESM/CJS/type
+evidence badges, and derive loading examples with synchronous Effect data utilities. They preserve
+export conditions, type-mapping order, and absent-versus-declared values. Vue owns reactive reads and
+disclosures; Vue Query owns metadata requests. These calculations describe declarations, not verified
+runtime compatibility.
+
+Dependency tables, change groups, disclosure decisions and range-resolver links use synchronous Effect
+calculations in `app/components/comparison/dependencyPresentation.ts`. Vue owns reactive reads and
+disclosure state. Optional requirements override runtime declarations. Resolver links remain ordinary
+anchors, including copied links and navigation in a new tab.
+
+Factual source lists and advisory groups use synchronous Effect calculations in
+`app/components/comparison/comparisonEvidencePresentation.ts`. Links keep package path segments
+separate from version segments. Incomplete coverage leaves one-sided advisory matches unconfirmed.
+
+Installation views use synchronous Effect calculations in
+`app/components/comparison/installScripts.ts`. Vue supplies reactive readers and owns disclosure state.
+Declared commands keep their hook order. Static findings retain their first-seen action groups, and code
+excerpts remain text. These checks do not execute installation code or establish that a package is safe.
+
+Comparison details and briefing views use synchronous Effect presentation helpers beside their components.
+Vue owns reactive reads and disclosure state. Citations use the briefing's own ordered sources. Vue updates
+the disclosure state before the native citation handler finds and scrolls to the target. These projections
+do not change query ownership or start AI generation.
+
+Hover and six-row viewport decisions use synchronous Effect data utilities. Vue owns open state and
+post-render cleanup. Each viewport observes its first six matching rows and its container. Resize
+measurements use the rows and count captured by that watcher run. Longer lists keep keyboard focus and
+scrolling.
+
+The [application programming model](adrs/effect-application-model.md) explains why calculations and
+workflows use Effect while framework state and concrete native integrations keep their own owners.
+
 ## Server module ownership
 
 Server code is grouped by responsibility:
@@ -78,17 +155,49 @@ The transport paths are:
 
 The built Nuxt Worker intercepts telemetry before Nitro's Cloudflare adapter buffers POST bodies. All other requests use the official adapter unchanged. Only the Cloudflare production Rollup entry is overridden; prerender and hot-module reload (HMR) keep Nitro's entries. Keep the direct `nitropack` pin aligned with Nuxt's adapter version during upgrades. Nuxt HMR uses a streaming H3 request bridge with the same ingestion policy. No diagnostic path generates briefings or changes evidence/job ownership.
 
+The Node request bridge tracks stream liveness with an Effect mutable reference.
+Native callbacks retain backpressure.
+Cancellation waits for an unfinished response to finish or close before destroying the incoming request.
+Telemetry configuration uses synchronous Effect guards and preserves live binding read order.
+Nitro's error hook remains synchronous and isolates diagnostic failures from application responses.
+
 [Telemetry decoding](../../shared/telemetry/telemetry.defs.ts) selects the ingress decoder with `decodeTelemetryPayload(signal)(value)`. The [bounded input schema](../../shared/telemetry/telemetryBounds.ts) checks traversal budgets and cycles before OTLP decoding or sanitization. Downstream helpers receive validated types.
 
 Header and stored trace-context readers also combine schema decoding with typed normalization. They retain the existing empty-header and absent-context fallbacks. Lifecycle-hook lookup checks runtime containers shallowly, without reading unrelated fields, and calls `waitUntil` with its original receiver.
 
+Shared field allowlists and resolved comparison metadata use synchronous Effect data utilities.
+The privacy library redacts fields before application filtering.
+Native record snapshots preserve getter and key order.
+
 OTLP instrumentation scopes identify the library (`effect`), separately from the reviewed `service.name` resource identity. Shared decoding and native-batch projection accept only that scope and remove scope versions and attributes. Browser ingress forces the browser resource identity but preserves the validated instrumentation scope.
+
+Native trace and log batches use synchronous Effect data transformations before strict decoding and JSON export.
+Projection keeps the first valid value for each allowed field and removes private events and status messages.
+Resource, scope, and record limits count input positions, including rejected records; the link limit counts valid links.
+Redaction counts include removed entries and saturate at the shared maximum. Nonnegative integer counts also
+accept values above JavaScript's safe integer range and clamp them before adding redactions. Missing log IDs
+stay absent, and projected objects do not share mutable data with their inputs.
 
 `briefing.job.settled` means the terminal state was successfully saved. Recovery lookups do not claim settlement. Dispatch and Queue events (`briefing.dispatch.decision`, `briefing.queue.decision`) explain attempts and acknowledgment/retry decisions; they do not change stale-writer protection or work ownership.
 
 When telemetry is enabled, browser failure capture covers Vue/app/chunk errors, uncaught exceptions, and promise rejections. A Faro Web SDK integration sends these through the app telemetry runtime. Nuxt captures SSR render and Nitro handler errors under `can-i-update-nuxt`.
 
 All captured failures first pass through `shared/telemetry/telemetryError.ts`. It allows reviewed error types, source names, and code-file-only stack locations. Exception messages are never exported. Server capture excludes telemetry-ingress recursion, expected outcomes below HTTP 500, and aborted requests. Turning telemetry off or losing its destination never changes application outcomes.
+
+Browser error filtering, source selection and queue admission use synchronous Effect data utilities.
+Faro and Nuxt callbacks stay synchronous. The app deduplicates errors with weak references and queues
+at most 32 sanitized logs until its runtime is ready. Stopping capture clears pending logs.
+Malformed events and diagnostic failures remain isolated from application results.
+
+The Nuxt plugin owns each app's diagnostic runtime and shares pending initialization. Hot reload
+replaces hooks while reusing the runtime. Generation checks prevent stale initialization from
+reattaching capture after shutdown. Effect owns query outcome and sampling decisions; native
+callbacks retain their synchronous error handling and Promise timing.
+
+Comparison-tier duration reads the same native wall clock at start and settlement. Replacing only one
+read with a runtime's replaceable clock would mix time sources. Flow timing and success sampling retain
+native `performance.now()` and `Math.random()`. Effect composes their duration, outcome, bucket and
+sampling decisions. SDK callbacks retain their receiver and native Promise behavior.
 
 Package search and metadata requests sample 10% of successes. Failures are never sampled out; typing aborts are silent. Records include `outcome`, fixed failure `reason` / `statusClass`, duration, and bounded `resultCount` buckets, never query text or payloads.
 
@@ -133,6 +242,13 @@ The resolver reads the cached package-metadata API and redirects to the exact, o
 
 `GET /api/package/{encodedPackageName}` obtains schema-validated metadata through the private evidence binding. Successful package indexes are shared across users in the per-package SQLite object for thirty minutes. Failed reads are not cached. This does not change the highest-match rule used by ordinary comparison selectors or the five-minute manifest cache.
 
+Effect owns public-route outcome selection and dependency resolution. Native H3 callbacks keep validation
+and response headers at the boundary. Declaration failures distinguish a confirmed registry `404` from
+temporary unavailability. Measurement collection remains in the evidence Worker.
+
+Request diagnostics distinguish invalid input from failures after validation. They attach package and
+version identity only after successful resolution, without adding retries or fallback collection.
+
 | Route                                                                    | Result and boundary                                                                                                                                                                                                  |
 | ------------------------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `GET /api/package/{encodedPackageName}/compare?from=…&to=…`              | Resolves manifests and compares declarations: dependencies, peers, Node requirements, modules/exports/types, licenses, and install scripts. No evidence binding, GitHub calls, archive inspection, or inference.     |
@@ -140,9 +256,75 @@ The resolver reads the cached package-metadata API and redirects to the exact, o
 | `GET /api/package/{encodedPackageName}/compare/briefing?from=…&to=…`     | Looks up a stored result using the server-built evidence hash. Returns `missing` or validated `available`. Never reads/changes a job, enqueues work, or generates. Failures are sanitized service errors.            |
 | `POST /api/package/{encodedPackageName}/compare/briefing?from=…&to=…`    | Builds evidence on the server and submits it privately. Returns `200` with a stored briefing, `202` with pending job identity/socket details, or a sanitized refusal. Can start paid generation; this is not a read. |
 
+Declaration comparison uses synchronous Effect data utilities within the collection workflow; it does not start a separate runtime. Optional dependencies override runtime dependencies with the same name. Dependency and install-script changes are sorted by name, and license lists are deduplicated and sorted. Export conditions and `typesVersions` retain their declared order because the first matching rule can affect resolution. A missing declaration remains distinct from an explicit `null`.
+
+Package-surface projections in the browser also use synchronous Effect data utilities.
+The path tree collects unique ancestor paths directly into an Effect set, then sorts segment by segment.
+Export conditions, fallback targets and compiler mappings keep declaration order.
+Absent export maps, empty maps and explicitly blocked targets remain distinct.
+Badges describe metadata or archive evidence, not verified loading support.
+These calculations return plain values; Vue owns rendering and interaction state.
+
+Version trees preserve visible path order and distinguish folders from declared paths.
+They show change labels only when export comparison is available. External `@types` lookup runs only
+on the client and is skipped when both versions have bundled type evidence. Its result applies only
+to the currently requested types package; it does not establish version compatibility.
+
+Loading previews use synchronous Effect data utilities for version selection, identifiers, condition
+labels and event decisions. Vue owns their open state and timer cleanup. Native focus calls remain
+synchronous. Arrow Down waits for Vue's DOM update before reading the current preview identifier.
+Conditions and fallback targets stay in declaration order; previews do not resolve them for a user's project.
+
 Sources: [collection and validation](../../server/comparison/collect.ts), [declaration comparator](../../server/comparison/declarations/compare.ts), [measurement comparator](../../server/comparison/measurements/compare.ts), [declarations route](../../server/api/package/[packageName]/compare/index.get.ts), [measurements route](../../server/api/package/[packageName]/compare/measurements/index.get.ts), [stored-briefing read route](../../server/api/package/[packageName]/compare/briefing/index.get.ts), [briefing submission route](../../server/api/package/[packageName]/compare/briefing/index.post.ts), and [evidence client boundary](../../server/api/package/[packageName]/compare/_internals/evidenceClient.ts).
 
 The browser supplies only package/version selectors, never trusted comparison facts. Measurement responses must pass the complete shared schema, match the requested package/versions, and contain no extra fields, including archive inventories. Briefing packets and service responses also pass schema validation.
+
+Declaration and measurement query functions use Effect to fetch and decode responses with their shared schemas
+before Vue Query caches them or reports a successful tier. Measurement decoding rejects extra fields at every
+level, including private archive inventories. Invalid successful responses become fixed, sanitized errors without
+the response payload or schema details. Transport failures and query cancellation keep their original errors and signals.
+
+Vue Query keeps ownership of query keys, freshness, retries, hydration, and cached plain values. Partial or
+unavailable evidence inside a valid measurement response remains a successful query with explicit uncertainty;
+it does not invalidate declarations or turn missing coverage into zero findings.
+
+Declaration, measurement and briefing queries share selector normalization and eligibility rules.
+Effect data utilities compute these decisions; Vue's computed values keep each selector lazy and cached.
+Automatic measurement and briefing queries stay client-only. Browser options retain unused query data
+for five minutes; server options keep the request client's default retention.
+
+Catalog query keys and eligibility also use synchronous Effect utilities. Search requires two UTF-16
+code units after trimming, using the browser's string-length measure. Metadata requires a nonempty
+trimmed package name. Vue keeps normalization lazy; Vue Query owns cache reuse and cancellation.
+
+The comparison form uses Effect to build version lookups, filter target versions and decide whether to navigate.
+Vue and Nuxt retain draft state, watchers and timers. Native navigation keeps its Promise timing and original errors.
+Native DOM calls move the form between the home page and header; Effect calculates eligibility and translations.
+Native division preserves the browser's handling of zero and non-finite dimensions.
+
+Select and Combobox use Effect for option lookups, selected values and search decisions.
+Vue keeps local state and watcher timing. Reka UI renders popovers and virtualized lists.
+Native DOM calls and Vue's nextTick keep focus timing.
+
+Page and identity decisions use synchronous Effect data utilities. Query hooks are created before the first
+await. Resolved declaration versions drive measurement and briefing queries independently. After server
+prefetch, measurement presentation reads the request cache without changing the query observer's state.
+Redirect decisions compare the raw URL path with the resolved identity. Navigation keeps the current query
+and fragment.
+
+Route selectors, validation and titles use synchronous Effect utilities. Vue keeps route reads lazy and owns
+the client path watcher. Nuxt registers page metadata. Shell setup does not wait for comparison queries;
+server HTML is still buffered until the comparison body resolves.
+
+Briefing presentation selects server-seeded cache data, pending state and sources with Effect utilities.
+Vue Query remains the cache owner. Query callbacks publish job status synchronously; Vue's watcher resets
+it when the query key changes.
+
+Server prefetch decisions use synchronous Effect programs. Vue Query keeps ownership of cached data.
+Only cache entries that are not successful are removed after declaration prefetch, so the browser can recover.
+For eligible reviewed comparisons, measurements start before the stored-note read and finish even if that read
+misses or fails. Other comparisons prefetch measurements only after an exact stored-note hit has filled the
+briefing cache. Native Promise continuations preserve request timing and original errors.
 
 Missing bindings, transport or upstream failures, and protocol violations become sanitized service failures. There is no fallback to browser-side collection or generation.
 
@@ -224,7 +406,17 @@ The [public middleware](../../server/middleware/rateLimit.ts) checks Cloudflare'
 
 An incoming server-rendered (SSR) request is admitted once, including its internal API fetches. Static assets and cached responses served by Cloudflare without Nitro are outside this check. Worker-first asset routing is not enabled.
 
+Admission uses synchronous Effect data utilities for caller identity and refusal policy.
+The original platform request weakly owns one native admission Promise, including failures.
+Native WebCrypto and limiter awaits preserve SDK behavior while internal API calls reuse admission.
+Security defaults are also synchronous. They leave route headers that H3 reports as present unchanged.
+
 The built Cloudflare [Worker entry](../../server/telemetry/workerEntry.ts) handles `/api/telemetry/v1/*` before Nitro. Its [telemetry ingress](../../server/api/telemetry/_internals/ingress.ts) has separate per-isolate admission: 30 requests per client per 60 seconds, at most eight active requests, and 128 client buckets. These signal requests do not consume the public middleware allowance. This in-memory protection is not a global limiter.
+
+Browser telemetry ingress uses Effect for validation, admission state, signal selection, resource projection and forwarding decisions.
+The native reader adapter preserves Promise, cancellation and timer settlement behavior.
+The collector response is consumed inside its native fetch adapter.
+The registered lifetime Promise retains admission until forwarding and response cancellation settle, including when waitUntil throws.
 
 The stricter `BRIEFING_GENERATION_LIMITER` initially allows three new generations per 60 seconds. The job owner checks it under the acceptance lock, after checking D1 and reusing queued/running work. A refusal creates or advances no job and dispatches no work. Explicit retries that create another generation count again. Socket observation, Queue delivery, D1 reads, and pending joins do not.
 
@@ -234,7 +426,11 @@ The key is not evidence identity, authentication, or anonymization. It never ent
 
 Refusals return sanitized `429`, `Retry-After: 60`, `no-store`, and structured `data.code` (`request-rate-limited` or `generation-rate-limited`) with `retryAfter: 60`. This is conservative retry advice, not a guaranteed reset time. A failed limiter binding fails closed with sanitized `503`.
 
-Nitro returns its sanitized JSON error envelope for thrown page and API errors, including requests that accept HTML. Unknown routes return `404`; `/sitemap.xml` is not implemented and also returns `404`. The response keeps the original status and public error data. Error rendering does not make another routed request: Nuxt's Vue error renderer would lose Cloudflare bindings on that internal fetch and turn an admitted request's error into a false protection-unavailable `503`.
+Nitro returns its sanitized JSON error envelope for thrown page and API errors, including requests that accept HTML.
+Unknown routes return `404`. Sitemap and robots output are ordinary admitted discovery routes.
+The response keeps the original status and public error data. Error rendering does not make another routed request:
+Nuxt's Vue error renderer would lose Cloudflare bindings on that internal fetch and turn an admitted request's error
+into a false protection-unavailable `503`.
 
 Browser requests disable transport/query retries for 429, reconnect refetch, and retry-on-mount. Manual retry controls recover comparison, measurements, and notes separately. The existing single briefing retry after 503 stays bounded.
 
@@ -337,7 +533,18 @@ The [response policy](../../server/plugins/responseCache.ts) caches only success
 - Comparison pages: 12 hours, only after SSR has hydrated a validated stored briefing and successful measurements.
 - Misses, pending/failed briefings, evidence/storage errors, other routes, APIs, and non-HTML responses: `no-store`.
 
+These rules belong to Nitro's response hook. Nitro's separate JSON error responder sets
+`Cache-Control: no-cache` for an unknown-route `404` and does not add the CDN-specific header.
+Declaration-error HTML still uses `no-store` for both headers.
+
 `Cache-Control: no-cache` makes browsers revalidate. Cloudflare's CDN-specific header sets the edge TTL and uses `must-revalidate` to prevent stale serving after expiry. Comparison routes disable SSR streaming so this decision and its headers are final before the response starts.
+
+Response cache and search-indexing decisions use synchronous Effect data utilities. Nitro owns response
+hooks and render buffering; H3 owns header reads and writes. Static HTML asks browsers to revalidate
+and allows Cloudflare to cache it for one year. Eligible comparison HTML allows twelve hours.
+
+Search indexing also requires explicit deployment opt-in and eligible server-rendered facts. Eligible
+pages keep any stricter route-owned robots header.
 
 The [frontend Wrangler config](../../wrangler.jsonc) enables native Workers Cache for hosted `env.stage` (stage) and `env.production`. Cross-version sharing is off: each hosted environment starts with a cold Worker-version cache. Cloudflare may evict entries sooner, so the one-year homepage, privacy, and about TTLs do not promise retention until deploy.
 

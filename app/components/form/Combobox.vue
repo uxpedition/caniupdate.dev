@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { Check, Search } from '@lucide/vue';
+import { Array as Arr, Boolean as Bool, Match, Option, Predicate } from 'effect';
 import {
   ComboboxAnchor as RekaComboboxAnchor,
   ComboboxContent as RekaComboboxContent,
@@ -16,6 +17,8 @@ import { nextTick, ref, watch } from 'vue';
 import LoadingMessage from '~/components/element/LoadingMessage.vue';
 import Input from '~/components/form/Input.vue';
 import { cn } from '~/utils/cn';
+
+import { hasSearchTerm, initialSearchTerm, isPositive, nullableSelection, optionLabel } from './selectionPolicy';
 
 defineOptions({ inheritAttrs: false });
 
@@ -54,9 +57,9 @@ const emit = defineEmits<{
   select: [option: ComboboxOption];
 }>();
 
-const selectedValue = ref<string | null>(props.modelValue ?? null);
+const selectedValue = ref<string | null>(nullableSelection(props.modelValue));
 
-const searchTerm = ref(props.searchTerm ?? '');
+const searchTerm = ref(initialSearchTerm(props.searchTerm));
 
 const open = ref(false);
 
@@ -65,59 +68,90 @@ let skipNextSearchTermChange = false;
 watch(
   () => props.modelValue,
   (value) => {
-    selectedValue.value = value ?? null;
+    selectedValue.value = nullableSelection(value);
   },
 );
+
+const needsSearchSync = (value: string) => value !== searchTerm.value;
+
+const synchronizeSearch = Option.match({
+  onNone: () => undefined,
+  onSome: (term: string) => {
+    searchTerm.value = term;
+  },
+});
 
 watch(
   () => props.searchTerm,
   (value) => {
-    if (value !== undefined && value !== searchTerm.value) {
-      searchTerm.value = value;
-    }
+    synchronizeSearch(Option.filter(Option.fromUndefinedOr(value), needsSearchSync));
   },
 );
 
-watch(searchTerm, (value) => {
-  if (skipNextSearchTermChange) {
-    skipNextSearchTermChange = false;
-    open.value = false;
+const consumeSearchChange = Match.type<string>().pipe(
+  Match.when(
+    () => skipNextSearchTermChange,
+    () => {
+      skipNextSearchTermChange = false;
+      open.value = false;
+    },
+  ),
+  Match.orElse((value) => {
+    emit('update:searchTerm', value);
+    emit('search', value);
+    open.value = hasSearchTerm(value);
+  }),
+);
 
-    return;
-  }
+// Vue owns pre-flush batching: selection's label write consumes exactly one queued change.
+watch(searchTerm, consumeSearchChange);
 
-  emit('update:searchTerm', value);
-  emit('search', value);
-  open.value = value.trim().length > 0;
+const shouldOpenForOptions = Predicate.and(isPositive, () => hasSearchTerm(searchTerm.value));
+
+const openForOptions = Bool.match({
+  onTrue: () => {
+    open.value = true;
+  },
+  onFalse: () => undefined,
 });
 
 watch(
   () => props.options.length,
   (length) => {
-    if (length > 0 && searchTerm.value.trim()) {
-      open.value = true;
-    }
+    openForOptions(shouldOpenForOptions(length));
   },
 );
 
+const emitSelectedOption = Option.match({
+  onNone: () => undefined,
+  onSome: (option: ComboboxOption) => emit('select', option),
+});
+
+const updateSelectedSearchTerm = Match.type<string>().pipe(
+  Match.when(
+    (value) => searchTerm.value !== value,
+    (value) => {
+      skipNextSearchTermChange = true;
+      searchTerm.value = value;
+    },
+  ),
+  Match.orElse(() => undefined),
+);
+
 const handleSelectedValue = (value: string) => {
-  const option = props.options.find((item) => item.value === value);
-  const nextSearchTerm = option?.label ?? value;
+  const option = Arr.findFirst(props.options, (item) => item.value === value);
+  const nextSearchTerm = Option.getOrElse(option.pipe(optionLabel), () => value);
 
   selectedValue.value = value;
 
-  if (searchTerm.value !== nextSearchTerm) {
-    skipNextSearchTermChange = true;
-    searchTerm.value = nextSearchTerm;
-  }
+  updateSelectedSearchTerm(nextSearchTerm);
 
   open.value = false;
   emit('update:modelValue', value);
 
-  if (option) {
-    emit('select', option);
-  }
+  emitSelectedOption(option);
 
+  // Keep Vue's native callback turn; do not await or move synchronous emissions into a fiber.
   void nextTick(() => {
     open.value = false;
   });

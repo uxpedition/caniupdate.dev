@@ -147,6 +147,51 @@ describe('measurement and advisory comparison rules', () => {
     });
   });
 
+  it('preserves provider uncertainty reasons before the missing-side reason', () => {
+    const from = version({
+      dist: { tarball: '', unpackedSize: 0 },
+      bundleSize: {
+        provider: 'bundlephobia',
+        url: '',
+        status: 'available',
+        name: 'example',
+        version: '1.0.0',
+        retrievedAt: '',
+        size: 100,
+        gzip: 50,
+        ignoredMissingDependencies: ['native'],
+      },
+    });
+
+    const result = compareMeasurements(from, version());
+
+    expect(result.sizes.bundle.minified).toEqual({
+      status: 'partial',
+      from: 100,
+      to: null,
+      delta: null,
+      percent: null,
+      reasons: ['Provider build omitted dependencies; estimates are not comparable', 'to measurement unavailable'],
+    });
+    expect(result.sizes.unpacked).toEqual({
+      status: 'partial',
+      from: 0,
+      to: null,
+      delta: null,
+      percent: null,
+      reasons: ['to measurement unavailable'],
+      sources: { from: 'registry', to: null },
+    });
+    expect(compareMeasurements(version(), version()).sizes.bundle.gzip).toEqual({
+      status: 'unavailable',
+      from: null,
+      to: null,
+      delta: null,
+      percent: null,
+      reasons: ['from measurement unavailable', 'to measurement unavailable'],
+    });
+  });
+
   it('groups aliases transitively while preserving old-only and target-only findings', () => {
     const old = advisory('OLD', ['CVE-1']);
     const bridge = advisory('BRIDGE', ['CVE-1', 'CVE-2']);
@@ -176,5 +221,39 @@ describe('measurement and advisory comparison rules', () => {
       compareMeasurements(old, version({ vulnerabilities: { status: 'unavailable', count: null, advisories: [] } }))
         .advisories,
     ).toMatchObject({ status: 'partial', fromOnly: [], uncertain: [{ ids: ['OLD'] }] });
+  });
+
+  it('matches unavailable details through a known alias without treating related records as identities', () => {
+    const missing: PackageAdvisory = { id: 'CVE-1', url: 'https://osv.dev/CVE-1', detailsStatus: 'unavailable' };
+    const known = { ...advisory('GHSA-1', ['CVE-1', 'CVE-1']), related: ['RELATED'] };
+    const related = advisory('RELATED');
+
+    const result = compareMeasurements(
+      version({ vulnerabilities: vulnerabilities([related, missing], 'partial') }),
+      version({ vulnerabilities: vulnerabilities([known]) }),
+    ).advisories;
+
+    expect(result.both).toEqual([{ ids: ['CVE-1', 'GHSA-1'], aliases: ['CVE-1'], from: [missing], to: [known] }]);
+    expect(result.uncertain).toEqual([{ ids: ['RELATED'], aliases: [], from: [related], to: [] }]);
+    expect(result.fromOnly).toEqual([]);
+    expect(result.toOnly).toEqual([]);
+    expect(result.reasons).toEqual(['from advisory coverage partial; absence is not proof of resolution']);
+  });
+
+  it('keeps both unavailable-side reasons in comparison order instead of claiming an empty complete result', () => {
+    const unavailable = version({ vulnerabilities: { status: 'unavailable', count: null, advisories: [] } });
+
+    expect(compareMeasurements(unavailable, unavailable).advisories).toEqual({
+      status: 'unavailable',
+      coverage: { from: 'unavailable', to: 'unavailable' },
+      reasons: [
+        'from advisory coverage unavailable; absence is not proof of resolution',
+        'to advisory coverage unavailable; absence is not proof of resolution',
+      ],
+      fromOnly: [],
+      both: [],
+      toOnly: [],
+      uncertain: [],
+    });
   });
 });

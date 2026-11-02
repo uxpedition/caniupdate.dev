@@ -1,54 +1,84 @@
+import { Array, Function, Match, Predicate, Result, Schema, String } from 'effect';
+
 export type BuildIdentity =
   | { readonly commitSha: null; readonly repositoryUrl: null }
   | { readonly commitSha: string; readonly repositoryUrl: string };
 
-const COMMIT_SHA_PATTERN = /^[0-9a-f]{40}$/;
+// Keep the build SHA's existing `$` semantics, independently of release-receipt validation.
+const CommitShaSchema = Schema.String.check(Schema.isPattern(/^[0-9a-f]{40}$/));
 
-const isRepositoryOrigin = (url: URL): boolean =>
-  url.protocol === 'https:' && !url.username && !url.password && !url.search && !url.hash;
+const decodeCommitSha = Function.flow(
+  Schema.decodeUnknownResult(CommitShaSchema),
+  Result.mapError(
+    () => new Error('NUXT_BUILD_COMMIT_SHA must be a full 40-character lowercase hexadecimal commit SHA.'),
+  ),
+);
 
-const parseRepositoryUrl = (value: string): string => {
-  if (value !== value.trim()) {
-    throw new Error('NUXT_BUILD_REPOSITORY_URL must be an HTTPS GitLab project URL.');
-  }
+const repositoryUrlError = () => new Error('NUXT_BUILD_REPOSITORY_URL must be an HTTPS GitLab project URL.');
 
-  let url: URL;
+const RepositoryInputSchema = Schema.String.check(Schema.isTrimmed());
 
-  try {
-    url = new URL(value);
-  } catch {
-    throw new Error('NUXT_BUILD_REPOSITORY_URL must be an HTTPS GitLab project URL.');
-  }
+const isRepositoryOrigin = Schema.is(
+  Schema.Struct({
+    protocol: Schema.Literal('https:'),
+    username: Schema.Literal(''),
+    password: Schema.Literal(''),
+    search: Schema.Literal(''),
+    hash: Schema.Literal(''),
+  }),
+);
 
-  const projectPath = url.pathname.endsWith('/') ? url.pathname.slice(0, -1) : url.pathname;
-  const projectSegments = projectPath.split('/').slice(1);
+const isProjectSegments = Schema.is(
+  Schema.Array(
+    Schema.String.check(
+      Schema.isMinLength(1),
+      Schema.makeFilter(Predicate.not(Schema.is(Schema.Literals(['.', '..'])))),
+    ),
+  ).check(Schema.isMinLength(2)),
+);
 
-  if (
-    !isRepositoryOrigin(url) ||
-    projectSegments.length < 2 ||
-    projectSegments.some((segment) => segment === '' || segment === '.' || segment === '..')
-  ) {
-    throw new Error('NUXT_BUILD_REPOSITORY_URL must be an HTTPS GitLab project URL.');
-  }
+const isProjectPath = Function.flow(String.split('/'), Array.drop(1), isProjectSegments);
 
-  return `${url.origin}${projectPath}`;
-};
+const parseProjectPath = Function.flow(
+  String.replace(/\/$/, ''),
+  Result.succeed,
+  Result.filterOrFail(isProjectPath, repositoryUrlError),
+);
 
-export const parseBuildIdentity = (commitSha: string | undefined, repositoryUrl: string | undefined): BuildIdentity => {
-  const hasCommitSha = commitSha !== undefined && commitSha !== '';
-  const hasRepositoryUrl = repositoryUrl !== undefined && repositoryUrl !== '';
+const parseRepositoryUrl = Function.flow(
+  Schema.decodeUnknownResult(RepositoryInputSchema),
+  Result.mapError(repositoryUrlError),
+  Result.flatMap((value) =>
+    // WHATWG parsing owns URL normalization; admission and projection remain in the Result pipeline.
+    Result.try({ try: () => new URL(value), catch: repositoryUrlError }),
+  ),
+  Result.filterOrFail(isRepositoryOrigin, repositoryUrlError),
+  Result.flatMap((url) => parseProjectPath(url.pathname).pipe(Result.map((path) => `${url.origin}${path}`))),
+);
 
-  if (!hasCommitSha && !hasRepositoryUrl) {
-    return { commitSha: null, repositoryUrl: null };
-  }
+const isAbsent = Schema.is(Schema.Union([Schema.Undefined, Schema.Literal('')]));
 
-  if (!hasCommitSha || !hasRepositoryUrl) {
-    throw new Error('NUXT_BUILD_COMMIT_SHA and NUXT_BUILD_REPOSITORY_URL must be configured together.');
-  }
+const isPresent = Schema.is(Schema.String.check(Schema.isMinLength(1)));
 
-  if (!COMMIT_SHA_PATTERN.test(commitSha)) {
-    throw new Error('NUXT_BUILD_COMMIT_SHA must be a full 40-character lowercase hexadecimal commit SHA.');
-  }
+const buildIdentity = Match.type<{
+  readonly commitSha: string | undefined;
+  readonly repositoryUrl: string | undefined;
+}>().pipe(
+  Match.when({ commitSha: isAbsent, repositoryUrl: isAbsent }, () =>
+    Result.succeed<BuildIdentity>({ commitSha: null, repositoryUrl: null }),
+  ),
+  Match.when({ commitSha: isPresent, repositoryUrl: isPresent }, ({ commitSha, repositoryUrl }) =>
+    Result.gen(function* () {
+      const sha = yield* decodeCommitSha(commitSha);
+      const repository = yield* parseRepositoryUrl(repositoryUrl);
 
-  return { commitSha, repositoryUrl: parseRepositoryUrl(repositoryUrl) };
-};
+      return { commitSha: sha, repositoryUrl: repository };
+    }),
+  ),
+  Match.orElse(() =>
+    Result.fail(new Error('NUXT_BUILD_COMMIT_SHA and NUXT_BUILD_REPOSITORY_URL must be configured together.')),
+  ),
+);
+
+export const parseBuildIdentity = (commitSha: string | undefined, repositoryUrl: string | undefined): BuildIdentity =>
+  Result.getOrThrow(buildIdentity({ commitSha, repositoryUrl }));

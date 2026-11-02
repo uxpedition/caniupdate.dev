@@ -2,7 +2,7 @@
 // package/version manifests; complete evidence (tarball inventory, advisories, bundle sizes, and release notes) is
 // collected only for the AI briefing pipeline.
 
-import { Effect, Schema } from 'effect';
+import { Array, Effect, Record, Schema, Struct } from 'effect';
 import { HttpClient } from 'effect/http';
 import { maxSatisfying, validRange } from 'semver';
 
@@ -32,7 +32,7 @@ import { compareDeclarations } from './declarations/compare';
 import { cacheKey, runCached } from './evidence/cacheLookup';
 import type { PackageEvidenceFailure } from './evidence/errors';
 import { getPackageReleaseNotes } from './evidence/releaseNotes';
-import type { ComparisonEvidenceServices } from './evidence/services';
+import type { ComparisonEvidenceCacheOptions, ComparisonEvidenceServices } from './evidence/services';
 import { cachedTarball } from './evidence/tarball';
 import { getBundledTypeEvidence } from './measurements/bundledTypes';
 import { getVersionBundleSize } from './measurements/bundleSize';
@@ -43,6 +43,35 @@ export const EVIDENCE_CACHE_MAX_AGE_MS = 300_000;
 
 export const EVIDENCE_COLLECTOR_REVISION = 'comparison-evidence-v1';
 
+const manifestCacheOptions: ComparisonEvidenceCacheOptions<RegistryVersionManifest> = {
+  ttlMs: EVIDENCE_CACHE_MAX_AGE_MS,
+  cacheable: () => true,
+  isValid: Schema.is(RegistryVersionManifestSchema),
+};
+
+const VulnerabilityPairSchema = Schema.Struct({
+  from: PackageVulnerabilitiesSchema,
+  to: PackageVulnerabilitiesSchema,
+});
+
+const vulnerabilitiesCacheOptions: ComparisonEvidenceCacheOptions<typeof VulnerabilityPairSchema.Type> = {
+  ttlMs: EVIDENCE_CACHE_MAX_AGE_MS,
+  cacheable: (value) => value.from.status === 'available' && value.to.status === 'available',
+  isValid: Schema.is(VulnerabilityPairSchema),
+};
+
+const bundleCacheOptions: ComparisonEvidenceCacheOptions<typeof PackageBundleSizeSchema.Type> = {
+  ttlMs: EVIDENCE_CACHE_MAX_AGE_MS,
+  cacheable: (value) => value.status === 'available',
+  isValid: Schema.is(PackageBundleSizeSchema),
+};
+
+const releaseNotesCacheOptions: ComparisonEvidenceCacheOptions<typeof PackageReleaseNotesSchema.Type> = {
+  ttlMs: EVIDENCE_CACHE_MAX_AGE_MS,
+  cacheable: (value) => value.status === 'available',
+  isValid: Schema.is(PackageReleaseNotesSchema),
+};
+
 type EvidenceProvider = typeof TelemetryProviderSchema.Type;
 
 type ProviderStatus = 'available' | 'partial' | 'unavailable';
@@ -50,9 +79,9 @@ type ProviderStatus = 'available' | 'partial' | 'unavailable';
 // One summary per provider lookup: `unavailable` only when every side is unavailable, `partial` for any other
 // degradation, and nothing when every side is available. Request-wide failures stay on the error path.
 const reportProviderAvailability = (provider: EvidenceProvider, ...statuses: ReadonlyArray<ProviderStatus>) => {
-  if (statuses.every((status) => status === 'available')) return Effect.void;
+  if (Array.every(statuses, (status) => status === 'available')) return Effect.void;
 
-  const outcome = statuses.every((status) => status === 'unavailable') ? 'unavailable' : 'partial';
+  const outcome = Array.every(statuses, (status) => status === 'unavailable') ? 'unavailable' : 'partial';
 
   return Effect.logInfo('evidence.collection.completed').pipe(
     Effect.annotateLogs({ operation: 'collection', provider, outcome }),
@@ -71,7 +100,7 @@ const registryVersionManifestRequest = Effect.fnUntraced(
       });
 
       const metadata = yield* Schema.decodeUnknownEffect(RegistryPackageMetadataSchema)(response);
-      const selected = maxSatisfying(Object.keys(metadata.versions), selector);
+      const selected = maxSatisfying(Record.keys(metadata.versions), selector);
 
       if (selected === null) return yield* Effect.fail(new Error('No matching published release'));
 
@@ -95,7 +124,7 @@ const getManifest = (packageName: string, version: string, services?: Comparison
     cacheKey('manifest', { revision: EVIDENCE_COLLECTOR_REVISION, packageName, version }),
     request,
     services,
-    { ttlMs: EVIDENCE_CACHE_MAX_AGE_MS, cacheable: () => true, isValid: Schema.is(RegistryVersionManifestSchema) },
+    manifestCacheOptions,
   );
 
   return Effect.cached(cached);
@@ -160,11 +189,7 @@ const cachedVulnerabilities = (
     cacheKey('osv', { revision: EVIDENCE_COLLECTOR_REVISION, packageName, fromVersion, toVersion }),
     getPackageVulnerabilities(packageName, fromVersion, toVersion),
     services,
-    {
-      ttlMs: EVIDENCE_CACHE_MAX_AGE_MS,
-      cacheable: (value) => value.from.status === 'available' && value.to.status === 'available',
-      isValid: Schema.is(Schema.Struct({ from: PackageVulnerabilitiesSchema, to: PackageVulnerabilitiesSchema })),
-    },
+    vulnerabilitiesCacheOptions,
   ).pipe(Effect.tap((value) => reportProviderAvailability('osv', value.from.status, value.to.status)));
 
 const cachedBundleVersion = (packageName: string, version: string, services?: ComparisonEvidenceServices) =>
@@ -173,11 +198,7 @@ const cachedBundleVersion = (packageName: string, version: string, services?: Co
     cacheKey('bundle', { revision: EVIDENCE_COLLECTOR_REVISION, packageName, version }),
     getVersionBundleSize(packageName, version),
     services,
-    {
-      ttlMs: EVIDENCE_CACHE_MAX_AGE_MS,
-      cacheable: (value) => value.status === 'available',
-      isValid: Schema.is(PackageBundleSizeSchema),
-    },
+    bundleCacheOptions,
   );
 
 const cachedReleaseNotes = (
@@ -196,11 +217,7 @@ const cachedReleaseNotes = (
       services?.githubToken ?? (typeof process === 'undefined' ? undefined : process.env.GITHUB_TOKEN),
     ),
     services,
-    {
-      ttlMs: EVIDENCE_CACHE_MAX_AGE_MS,
-      cacheable: (value) => value.status === 'available',
-      isValid: Schema.is(PackageReleaseNotesSchema),
-    },
+    releaseNotesCacheOptions,
   ).pipe(Effect.tap((value) => reportProviderAvailability('release-notes', value.status)));
 
 const collectMeasurementEvidence = (
@@ -273,20 +290,23 @@ const collectMeasurements = (
     return { from: fromVersion, to: toVersion, comparison: compareMeasurements(fromVersion, toVersion) };
   });
 
-const toTarballSummary = ({ status, reasons, url, files, changelogs }: PackageTarball): TarballSummary => ({
-  status,
-  reasons,
-  url,
-  fileCount: files.length,
-  changelogCount: changelogs.length,
+const toTarballSummary = (tarball: PackageTarball): TarballSummary => ({
+  status: tarball.status,
+  reasons: tarball.reasons,
+  url: tarball.url,
+  fileCount: Array.length(tarball.files),
+  changelogCount: Array.length(tarball.changelogs),
 });
 
-const toMeasuredVersion = ({ tarball, ...version }: ComparisonVersion): MeasuredPackageVersion => ({
-  ...version,
-  bundledTypes: getBundledTypeEvidence(version.moduleFormat, tarball),
-  installAnalysis: tarball.installInspection.analysis,
-  tarball: toTarballSummary(tarball),
-});
+const PRIVATE_MEASUREMENT_FIELDS = ['tarball'] as const;
+
+const toMeasuredVersion = (version: ComparisonVersion): MeasuredPackageVersion =>
+  // Append to the selected, newly owned target; keep archive data out without recopying public fields.
+  Object.assign(Struct.omit(version, PRIVATE_MEASUREMENT_FIELDS), {
+    bundledTypes: getBundledTypeEvidence(version.moduleFormat, version.tarball),
+    installAnalysis: version.tarball.installInspection.analysis,
+    tarball: toTarballSummary(version.tarball),
+  });
 
 /** Measurement evidence for a resolved pair; the per-file inventory stays server-side. */
 export function getComparisonMeasurements(

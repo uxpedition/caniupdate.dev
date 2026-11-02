@@ -1,4 +1,4 @@
-import { Data, Duration, Effect, Schema } from 'effect';
+import { Data, Duration, Effect, flow, Match, Number, Option, Schema } from 'effect';
 
 import type { PackageBriefing } from '#shared/comparison/briefing/briefing.defs';
 import { decodeBriefingJobEvent, type BriefingJobEvent } from '#shared/comparison/briefing/briefingJob.defs';
@@ -60,8 +60,6 @@ const throwSubscriptionAbort = (signal: AbortSignal): never => {
   throw abortError;
 };
 
-const isScalarString = Schema.is(Schema.String);
-
 type CompletedBriefing = { readonly _tag: 'completed'; readonly briefing: PackageBriefing; readonly revision: number };
 
 type SocketOutcome = { readonly _tag: 'disconnected'; readonly revision: number } | CompletedBriefing;
@@ -78,40 +76,37 @@ const isIgnoredSocketMessage = $is('ignored');
 
 const isCompletedSocketMessage = $is('completed');
 
-/** Parses one text frame against the worker's protocol; malformed JSON or a protocol violation yields undefined. */
-const decodeJobEventFrame = (data: string): BriefingJobEvent | undefined => {
-  try {
-    return decodeBriefingJobEvent(JSON.parse(data));
-  } catch {
-    return undefined;
-  }
-};
+const decodeJsonFrame = Schema.decodeUnknownOption(Schema.fromJsonString(Schema.Unknown));
 
-/** Classifies one decoded frame against the highest revision this subscription has already applied. */
-const messageFromJobEvent = (frame: BriefingJobEvent, highest: number): SocketMessage => {
-  if (frame.revision <= highest) return ignored();
+const decodeProtocolFrame = Option.liftThrowable(decodeBriefingJobEvent);
 
-  if (frame.status === 'available') return completed({ briefing: frame.briefing, revision: frame.revision });
+/** Reuses the strict public decoder; JSON and protocol failures stay inside the same optional result. */
+const decodeJobEventFrame = flow(decodeJsonFrame, Option.flatMap(decodeProtocolFrame));
 
-  if (frame.status === 'unavailable') {
-    return completed({
+const projectJobEvent = Match.type<BriefingJobEvent>().pipe(
+  Match.when({ status: 'available' }, (frame) => completed({ briefing: frame.briefing, revision: frame.revision })),
+  Match.when({ status: 'unavailable' }, (frame) =>
+    completed({
       briefing: { status: 'unavailable', reason: frame.reason, bullets: [], sources: [] },
       revision: frame.revision,
-    });
-  }
+    }),
+  ),
+  Match.orElse((frame) => status({ status: frame.status, revision: frame.revision })),
+);
 
-  return status({ status: frame.status, revision: frame.revision });
-};
+/** Classifies one decoded frame against the highest revision this subscription has already applied. */
+const messageFromJobEvent = (frame: BriefingJobEvent, highest: number): SocketMessage =>
+  Number.isLessThanOrEqualTo(frame.revision, highest) ? ignored() : projectJobEvent(frame);
 
 /**
  * Reads one WebSocket message against the worker's protocol and classifies it against the highest applied revision.
  * Non-text, malformed, and off-protocol frames yield undefined; the subscription fails on them.
  */
 const messageFromSocketEvent = (event: MessageEvent, highest: number): SocketMessage | undefined => {
+  // The WebSocket getter is a native ABI read, outside JSON/protocol failure recovery.
   const data: unknown = event.data;
-  const frame = isScalarString(data) ? decodeJobEventFrame(data) : undefined;
 
-  return frame === undefined ? undefined : messageFromJobEvent(frame, highest);
+  return Option.getOrUndefined(Option.map(decodeJobEventFrame(data), (frame) => messageFromJobEvent(frame, highest)));
 };
 
 const reportBriefingStatus = (onStatus: (state: BriefingStatus) => void, state: BriefingStatus): Error | undefined => {

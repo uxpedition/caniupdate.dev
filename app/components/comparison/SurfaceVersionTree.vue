@@ -3,61 +3,15 @@ import { computed } from 'vue';
 
 import RowViewport from '~/components/comparison/RowViewport.vue';
 
-import type { SurfaceComparison, SurfaceEntry } from './packageSurface.defs';
+import type { SurfaceComparison } from './packageSurface.defs';
 import SurfacePathPreview from './SurfacePathPreview.vue';
+import { surfaceVersionNodes } from './surfaceVersionPresentation';
 
 const props = defineProps<{ surface: SurfaceComparison; side: 'from' | 'to' }>();
 
 const version = computed(() => props.surface[props.side]);
 
-function changeLabel(entry: SurfaceEntry, before: ReadonlySet<string>, after: ReadonlySet<string>): string {
-  if (before.has(entry.key) && after.has(entry.key)) {
-    return entry.from.signature === entry.to.signature ? '' : 'Changed';
-  }
-
-  if (props.side === 'to' && after.has(entry.key)) return 'New';
-
-  if (props.side === 'from' && before.has(entry.key)) return 'Removed';
-
-  return '';
-}
-
-const nodes = computed(() => {
-  const current = version.value;
-
-  if (current.declaredKeys.length === 0 && current.exportCount === 0) return [];
-  const declared = new Set(current.declaredKeys);
-  const visible = new Set(['.', ...declared]);
-  const before = new Set(props.surface.from.exportKeys);
-  const after = new Set(props.surface.to.exportKeys);
-
-  for (const key of declared) {
-    const parts = key.split('/');
-
-    for (let index = 1; index < parts.length; index += 1) visible.add(parts.slice(0, index).join('/'));
-  }
-
-  const entries = props.surface.entries.filter((entry) => visible.has(entry.key));
-  const lastChildren = new Map<string, string>();
-
-  for (const entry of entries) {
-    if (entry.depth) lastChildren.set(entry.key.slice(0, entry.key.lastIndexOf('/')), entry.key);
-  }
-
-  return entries.map((entry) => {
-    const group = !declared.has(entry.key) && !(entry.key === '.' && current.declaredKeys.length === 0);
-    const change = props.surface.summary.status === 'available' ? changeLabel(entry, before, after) : '';
-
-    const parts = entry.key.split('/');
-
-    const branches = parts.slice(1).map((_, index) => ({
-      level: index + 1,
-      last: lastChildren.get(parts.slice(0, index + 1).join('/')) === parts.slice(0, index + 2).join('/'),
-    }));
-
-    return { entry, group, change, branches, hasChildren: lastChildren.has(entry.key) };
-  });
-});
+const nodes = computed(() => surfaceVersionNodes(props.surface, props.side));
 </script>
 
 <template>

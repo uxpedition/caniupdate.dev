@@ -1,13 +1,13 @@
 <script setup lang="ts">
 import { computed } from 'vue';
 
+import { dependencyComparisonDestination } from './dependencyPresentation';
+
 const props = defineProps<{ name: string; from: string; to: string }>();
 
 const emit = defineEmits<{ navigate: [] }>();
 
-const destination = computed(
-  () => `/resolve/${encodeURIComponent(props.name)}?${new URLSearchParams({ from: props.from, to: props.to })}`,
-);
+const destination = computed(() => dependencyComparisonDestination(props.name, props.from, props.to));
 </script>
 
 <template>

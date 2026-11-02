@@ -1,4 +1,4 @@
-import { Predicate, Schema } from 'effect';
+import { Array, Number, Option, Predicate, Record, Schema, String } from 'effect';
 
 import { sortSemverDescendingInPlace } from './compareSemver';
 
@@ -6,14 +6,26 @@ const PACKAGE_NAME_MAX_LENGTH = 214;
 
 const PACKAGE_NAME_STRUCTURE_PATTERN = /^(?:@[^/.][^/]*\/)?[^/.][^/]*$/;
 
+const stripScopeMarker = String.slice(1);
+
+const hasScopeMarker = String.startsWith('@');
+
+// URI component encoding is the npm segment admission contract, including native malformed-surrogate errors.
+const hasUrlSafeSegments = Array.every<string>((segment) => encodeURIComponent(segment) === segment);
+
+const findEngineSeparator = String.indexOf(' ');
+
+const filterPresentRelease = Option.filter(Boolean);
+
+const trimDescription = Option.map(String.trim);
+
+const filterNonemptyDescription = Option.filter(String.isNonEmpty);
+
 export const PackageNameSchema = Schema.String.check(
   Schema.isMaxLength(PACKAGE_NAME_MAX_LENGTH),
   Schema.isPattern(PACKAGE_NAME_STRUCTURE_PATTERN),
   Schema.makeFilter(
-    (name: string) =>
-      (name.startsWith('@') ? name.slice(1) : name)
-        .split('/')
-        .every((segment) => encodeURIComponent(segment) === segment),
+    (name: string) => hasUrlSafeSegments(String.split(hasScopeMarker(name) ? stripScopeMarker(name) : name, '/')),
     { expected: 'a URL-safe package name' },
   ),
 );
@@ -68,11 +80,15 @@ type LatestPackageRelease = {
 };
 
 export function toPackageMetadata(response: RegistryPackageMetadata): ParsedPackageMetadata {
-  const versions = Object.values(response.versions).map(({ version }) => version);
+  const versions = Record.collect(response.versions, (_, { version }) => version);
   sortSemverDescendingInPlace(versions);
 
   const latestVersion = response['dist-tags'].latest;
-  const latest = latestVersion === undefined ? undefined : response.versions[latestVersion];
+
+  // Direct lookup preserves the registry dictionary's existing property semantics.
+  const latest = Option.fromUndefinedOr(
+    latestVersion === undefined ? undefined : response.versions[latestVersion],
+  ).pipe(filterPresentRelease);
 
   const metadata: PackageMetadataResult = {
     name: response.name,
@@ -81,15 +97,18 @@ export function toPackageMetadata(response: RegistryPackageMetadata): ParsedPack
     versions,
   };
 
-  if (latest) {
-    const latestRelease: LatestPackageRelease = { version: latest.version };
+  return Option.match(latest, {
+    onNone: () => metadata,
+    onSome: (release) => {
+      const latestRelease: LatestPackageRelease = { version: release.version };
 
-    if (latest.deprecated !== undefined) latestRelease.deprecated = latest.deprecated;
+      if (release.deprecated !== undefined) latestRelease.deprecated = release.deprecated;
 
-    metadata.latestRelease = latestRelease;
-  }
+      metadata.latestRelease = latestRelease;
 
-  return metadata;
+      return metadata;
+    },
+  });
 }
 
 const RegistryPackageLicenseSchema = Schema.Struct({
@@ -176,10 +195,10 @@ export const ParsedPackageVersionSchema = Schema.Struct({
 
 export type ParsedPackageVersion = typeof ParsedPackageVersionSchema.Type;
 
-// `Array.isArray` does not narrow a `readonly` array arm out of the union, so this check needs its own guard.
-const isEngineDeclarationList = (
+// Keep the readonly-array refinement while reusing Effect's category guard without scanning or copying the list.
+const isEngineDeclarationList: (
   engines: NonNullable<RegistryVersionManifest['engines']>,
-): engines is readonly string[] => Array.isArray(engines);
+) => engines is readonly string[] = Array.isArray;
 
 // A bare engine name declares support without a version constraint, which is kept as an empty constraint.
 const toEngines = (engines: RegistryVersionManifest['engines']): Record<string, string> => {
@@ -191,15 +210,16 @@ const toEngines = (engines: RegistryVersionManifest['engines']): Record<string, 
     return engines;
   }
 
-  return Object.fromEntries(
-    engines.map((declaration) => {
-      const separator = declaration.indexOf(' ');
+  return Record.fromIterableWith(engines, (declaration) => {
+    const separator = findEngineSeparator(declaration);
 
-      return separator === -1
-        ? [declaration, '']
-        : [declaration.slice(0, separator), declaration.slice(separator + 1).trim()];
-    }),
-  );
+    if (Option.isNone(separator)) return [declaration, ''];
+
+    return [
+      String.slice(0, separator.value)(declaration),
+      String.trim(String.slice(Number.increment(separator.value))(declaration)),
+    ];
+  });
 };
 
 const toLicenses = (manifest: RegistryVersionManifest): readonly string[] => {
@@ -207,75 +227,86 @@ const toLicenses = (manifest: RegistryVersionManifest): readonly string[] => {
     return [Predicate.isString(manifest.license) ? manifest.license : manifest.license.type];
   }
 
-  return (manifest.licenses ?? []).map(({ type }) => type).filter((type) => type.length > 0);
+  return Array.reduce(manifest.licenses ?? [], Array.empty<string>(), (licenses, { type }) => {
+    if (String.isNonEmpty(type)) licenses.push(type);
+
+    return licenses;
+  });
 };
 
 // Published descriptions are free text: some versions carry none and others pad or blank the value.
-const toDescription = (manifest: RegistryVersionManifest): string | undefined => {
-  const description = manifest.description?.trim();
+const toDescription = (manifest: RegistryVersionManifest): string | undefined =>
+  Option.fromUndefinedOr(manifest.description).pipe(trimDescription, filterNonemptyDescription, Option.getOrUndefined);
 
-  return description === undefined || description === '' ? undefined : description;
+const toOptionalPeers = (peerDependenciesMeta: RegistryVersionManifest['peerDependenciesMeta']): readonly string[] =>
+  Record.reduce(peerDependenciesMeta ?? {}, Array.empty<string>(), (optionalPeers, meta, peerName) => {
+    if (meta.optional === true) optionalPeers.push(peerName);
+
+    return optionalPeers;
+  });
+
+// Fold only the selected fields; undefined is absent, while empty strings, zero and JSON null remain declared.
+const pickDefined = <T, K extends keyof T>(source: T, keys: readonly K[]): Partial<Pick<T, K>> => {
+  const fields: Partial<Pick<T, K>> = {};
+
+  return Array.reduce(keys, fields, (result, key) => {
+    if (source[key] !== undefined) result[key] = source[key];
+
+    return result;
+  });
 };
 
-const toOptionalPeers = (peerDependenciesMeta: RegistryVersionManifest['peerDependenciesMeta']): readonly string[] => {
-  const optionalPeers: string[] = [];
+const DIST_FIELDS = ['integrity', 'unpackedSize', 'fileCount'] as const;
 
-  for (const [peerName, meta] of Object.entries(peerDependenciesMeta ?? {})) {
-    if (meta.optional === true) {
-      optionalPeers.push(peerName);
-    }
-  }
+const MODULE_FIELDS = ['type', 'main', 'module', 'exports', 'types', 'typings', 'typesVersions'] as const;
 
-  return optionalPeers;
-};
-
-// Schema-derived outputs are readonly; these builders own their object until they return it.
-type Writable<T> = { -readonly [Key in keyof T]: T[Key] };
-
-type PackageIdentity = Pick<Writable<ParsedPackageVersion>, 'name' | 'version' | 'description'>;
-
-type PackageDeprecation = Pick<Writable<ParsedPackageVersion>, 'deprecated' | 'deprecationMessage'>;
+type PackageDistResult = { -readonly [Key in keyof ParsedPackageVersion['dist']]: ParsedPackageVersion['dist'][Key] };
 
 const toPackageDist = (dist: RegistryVersionManifest['dist']): ParsedPackageVersion['dist'] => {
-  const packageDist: Writable<ParsedPackageVersion['dist']> = { tarball: dist.tarball };
+  const result: PackageDistResult = { tarball: dist.tarball };
 
-  if (dist.integrity !== undefined) packageDist.integrity = dist.integrity;
+  return Array.reduce(
+    DIST_FIELDS,
+    result,
+    <Key extends (typeof DIST_FIELDS)[number]>(result: PackageDistResult, key: Key) => {
+      if (dist[key] !== undefined) result[key] = dist[key];
 
-  if (dist.unpackedSize !== undefined) packageDist.unpackedSize = dist.unpackedSize;
-
-  if (dist.fileCount !== undefined) packageDist.fileCount = dist.fileCount;
-
-  return packageDist;
+      return result;
+    },
+  );
 };
 
-const toModuleFormat = (manifest: RegistryVersionManifest): ParsedPackageVersion['moduleFormat'] => {
-  const moduleFormat: Writable<ParsedPackageVersion['moduleFormat']> = {};
+const toModuleFormat = (manifest: RegistryVersionManifest): ParsedPackageVersion['moduleFormat'] =>
+  pickDefined(manifest, MODULE_FIELDS);
 
-  if (manifest.type !== undefined) moduleFormat.type = manifest.type;
+const toInstallLifecycle = (scripts: RegistryVersionManifest['scripts']) =>
+  Array.reduce(
+    INSTALL_SCRIPT_NAMES,
+    { installScripts: Array.empty<string>(), installScriptCommands: Record.empty<string, string>() },
+    (lifecycle, name) => {
+      const command = scripts?.[name];
 
-  if (manifest.main !== undefined) moduleFormat.main = manifest.main;
+      if (command !== undefined) {
+        lifecycle.installScripts.push(name);
+        lifecycle.installScriptCommands[name] = command;
+      }
 
-  if (manifest.module !== undefined) moduleFormat.module = manifest.module;
-
-  if (manifest.exports !== undefined) moduleFormat.exports = manifest.exports;
-
-  if (manifest.types !== undefined) moduleFormat.types = manifest.types;
-
-  if (manifest.typings !== undefined) moduleFormat.typings = manifest.typings;
-
-  if (manifest.typesVersions !== undefined) moduleFormat.typesVersions = manifest.typesVersions;
-
-  return moduleFormat;
-};
+      return lifecycle;
+    },
+  );
 
 export function toPackageVersion(manifest: RegistryVersionManifest): ParsedPackageVersion {
-  const identity: PackageIdentity = { name: manifest.name, version: manifest.version };
   const description = toDescription(manifest);
 
-  if (description !== undefined) identity.description = description;
-  const deprecation: PackageDeprecation = { deprecated: manifest.deprecated !== undefined };
+  const identity = Option.match(Option.fromUndefinedOr(description), {
+    onNone: () => ({ name: manifest.name, version: manifest.version }),
+    onSome: (description) => ({ name: manifest.name, version: manifest.version, description }),
+  });
 
-  if (manifest.deprecated !== undefined) deprecation.deprecationMessage = manifest.deprecated;
+  const deprecation = Option.match(Option.fromUndefinedOr(manifest.deprecated), {
+    onNone: () => ({ deprecated: false }),
+    onSome: (deprecationMessage) => ({ deprecated: true, deprecationMessage }),
+  });
 
   return {
     ...identity,
@@ -287,14 +318,7 @@ export function toPackageVersion(manifest: RegistryVersionManifest): ParsedPacka
     peerDependencies: manifest.peerDependencies ?? {},
     optionalDependencies: manifest.optionalDependencies ?? {},
     optionalPeers: toOptionalPeers(manifest.peerDependenciesMeta),
-    installScripts: INSTALL_SCRIPT_NAMES.filter((name) => manifest.scripts?.[name] !== undefined),
-    installScriptCommands: Object.fromEntries(
-      INSTALL_SCRIPT_NAMES.flatMap((name) => {
-        const command = manifest.scripts?.[name];
-
-        return command === undefined ? [] : [[name, command]];
-      }),
-    ),
+    ...toInstallLifecycle(manifest.scripts),
     moduleFormat: toModuleFormat(manifest),
   };
 }

@@ -1,4 +1,4 @@
-import { Cause, Duration, Effect, Result } from 'effect';
+import { Array, Cause, Duration, Effect, MutableHashMap, Option, Predicate, Result, Struct } from 'effect';
 
 import type {
   OsvQueryBatchResponse,
@@ -16,24 +16,25 @@ type AvailableAdvisory = Extract<PackageAdvisory, { detailsStatus: 'available' }
 
 type AdvisoryBuilder = { -readonly [Key in keyof AvailableAdvisory]: AvailableAdvisory[Key] };
 
-function toPackageAdvisory(packageName: string, detail: OsvVulnerability, url: string): PackageAdvisory {
-  const { id, modified, published, summary, aliases, severity, references } = detail;
-  const advisory: AdvisoryBuilder = { id, url, detailsStatus: 'available', modified };
+type AdvisoryCoverage = {
+  seen: MutableHashMap.MutableHashMap<string, true>;
+  partial: boolean;
+  advisories: PackageAdvisory[];
+};
 
-  // Optional fields stay absent when OSV omitted them; exactOptionalPropertyTypes forbids assigning undefined.
-  if (published !== undefined) advisory.published = published;
+const ADVISORY_FIELDS = ['id', 'modified', 'published', 'summary', 'aliases', 'severity', 'references'] as const;
 
-  if (summary !== undefined) advisory.summary = summary;
-
-  if (aliases !== undefined) advisory.aliases = aliases;
-
-  if (severity !== undefined) advisory.severity = severity;
-
-  if (references !== undefined) advisory.references = references;
+function toPackageAdvisory(packageName: string, detail: OsvVulnerability, url: string): AvailableAdvisory {
+  // Reuse the fresh selection, preserving own omitted fields and explicitly empty values.
+  const advisory: AdvisoryBuilder = Object.assign(Struct.pick(detail, ADVISORY_FIELDS), {
+    url,
+    detailsStatus: 'available' as const,
+  });
 
   // Keep ranges intact rather than claiming every fixed event is an upgrade for this version.
   if (detail.affected !== undefined) {
-    advisory.affected = detail.affected.filter(
+    advisory.affected = Array.filter(
+      detail.affected,
       ({ package: pkg }) => pkg.ecosystem === 'npm' && pkg.name === packageName,
     );
   }
@@ -44,36 +45,45 @@ function toPackageAdvisory(packageName: string, detail: OsvVulnerability, url: s
 function toVersionVulnerabilities(
   packageName: string,
   result: OsvQueryBatchResponse['results'][number] | undefined,
-  details: ReadonlyMap<string, OsvVulnerability | undefined>,
+  details: MutableHashMap.MutableHashMap<string, OsvVulnerability | undefined>,
 ): PackageVulnerabilities {
   if (result === undefined) return unavailable;
 
-  const advisories: PackageAdvisory[] = [];
-  let partial = Boolean(result.next_page_token);
+  const initial: AdvisoryCoverage = {
+    seen: MutableHashMap.empty(),
+    partial: Predicate.isTruthy(result.next_page_token),
+    advisories: [],
+  };
 
-  for (const id of new Set(result.vulns?.map((vuln) => vuln.id))) {
-    const detail = details.get(id);
+  const coverage = Array.reduce(result.vulns ?? [], initial, (state, { id }) => {
+    if (MutableHashMap.has(state.seen, id)) return state;
+
+    MutableHashMap.set(state.seen, id, true);
+    const detail = Option.getOrUndefined(MutableHashMap.get(details, id));
     const url = `https://osv.dev/vulnerability/${encodeURIComponent(id)}`;
 
     if (detail === undefined || detail.id !== id) {
-      partial = true;
-      advisories.push({ id, url, detailsStatus: 'unavailable' });
-      continue;
+      state.partial = true;
+      state.advisories.push({ id, url, detailsStatus: 'unavailable' });
+    } else if (detail.withdrawn === undefined) {
+      state.advisories.push(toPackageAdvisory(packageName, detail, url));
     }
 
-    if (detail.withdrawn !== undefined) continue;
+    return state;
+  });
 
-    advisories.push(toPackageAdvisory(packageName, detail, url));
-  }
-
-  return { status: partial ? 'partial' : 'available', count: advisories.length, advisories };
+  return {
+    status: coverage.partial ? 'partial' : 'available',
+    count: Array.length(coverage.advisories),
+    advisories: coverage.advisories,
+  };
 }
 
 /** One batch request, then one detail request per unique returned ID; no retries or pagination. */
 export const getPackageVulnerabilities = Effect.fn('Osv.getPackageVulnerabilities')(
   function* (packageName: string, fromVersion: string, toVersion: string) {
     const batch = yield* queryBatch({
-      queries: [fromVersion, toVersion].map((version) => ({
+      queries: Array.map([fromVersion, toVersion], (version) => ({
         package: { name: packageName, ecosystem: 'npm' as const },
         version,
       })),
@@ -81,10 +91,12 @@ export const getPackageVulnerabilities = Effect.fn('Osv.getPackageVulnerabilitie
 
     if (Result.isFailure(batch)) return { from: unavailable, to: unavailable };
 
-    const ids = new Set(batch.success.results.flatMap((result) => result.vulns?.map(({ id }) => id) ?? []));
+    const ids = Array.reduce(batch.success.results, MutableHashMap.empty<string, true>(), (ids, result) =>
+      Array.reduce(result.vulns ?? [], ids, (ids, { id }) => MutableHashMap.set(ids, id, true)),
+    );
 
     const entries = yield* Effect.forEach(
-      ids,
+      MutableHashMap.keys(ids),
       (id) =>
         getVulnerability(id).pipe(
           Effect.result,
@@ -93,7 +105,7 @@ export const getPackageVulnerabilities = Effect.fn('Osv.getPackageVulnerabilitie
       { concurrency: 5 },
     );
 
-    const details = new Map(entries);
+    const details = MutableHashMap.fromIterable(entries);
 
     return {
       from: toVersionVulnerabilities(packageName, batch.success.results[0], details),

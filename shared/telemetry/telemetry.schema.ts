@@ -1,4 +1,4 @@
-import { Schema } from 'effect';
+import { BigInt as Big, flow, Schema } from 'effect';
 
 import { PackageNameSchema } from '../comparison/package/package.defs';
 
@@ -62,9 +62,11 @@ export const HexSpanIdSchema = Schema.String.check(
   }),
 );
 
+const isUint64Decimal = flow(Big.BigInt, Big.isLessThanOrEqualTo(18_446_744_073_709_551_615n));
+
 const UnixNanoSchema = Schema.String.check(
   Schema.isPattern(/^(?:0|[1-9][0-9]{0,19})$/),
-  Schema.makeFilter((value: string) => BigInt(value) <= 18_446_744_073_709_551_615n, {
+  Schema.makeFilter(isUint64Decimal, {
     expected: 'an unsigned 64-bit decimal nanosecond timestamp',
   }),
 );

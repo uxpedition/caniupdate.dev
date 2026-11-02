@@ -1,4 +1,4 @@
-import { Result, Schema } from 'effect';
+import { Array, Cause, Effect, Exit, Number as EffectNumber, Option, Schema } from 'effect';
 
 import {
   BRIEFING_EVIDENCE_MAX_BYTES,
@@ -10,7 +10,6 @@ import {
   type PackageMeasurementsResponse,
 } from '#shared/comparison/comparison.defs';
 import type {
-  PackageEvidenceBodyReadResult,
   PackageEvidenceBodyReader,
   PackageEvidenceNamespace,
   PackageEvidenceResponse,
@@ -54,235 +53,301 @@ export class PackageEvidenceClientError extends Error {
   }
 }
 
-export const decodePackageEvidenceRequest = (value: PackageEvidenceRequest): PackageEvidenceRequest => {
-  try {
-    return Schema.decodeUnknownSync(EvidenceRequestSchema)(value, { errors: 'all' });
-  } catch {
-    throw new PackageEvidenceClientError('protocol');
-  }
-};
+const decodeEvidenceRequestValue = Schema.decodeUnknownEffect(EvidenceRequestSchema);
 
-const decodeBriefingEvidenceJson = Schema.decodeResult(Schema.fromJsonString(BriefingEvidenceSchema));
+const decodePackageName = Schema.decodeUnknownEffect(PackageNameSchema);
 
-const decodeBriefingEvidence = (text: string): BriefingEvidence => {
-  const result = decodeBriefingEvidenceJson(text, { errors: 'all' });
+const decodeMetadata = Schema.decodeUnknownEffect(Schema.fromJsonString(ParsedPackageMetadataSchema));
 
-  if (Result.isFailure(result)) throw new PackageEvidenceClientError('protocol');
+const decodeEvidenceRequest = Effect.fnUntraced(
+  function* (value: PackageEvidenceRequest) {
+    return yield* decodeEvidenceRequestValue(value, { errors: 'all' });
+  },
+  Effect.catchCause(() => Effect.fail(new PackageEvidenceClientError('protocol'))),
+);
 
-  return result.success;
-};
+export const decodePackageEvidenceRequest = (value: PackageEvidenceRequest): PackageEvidenceRequest =>
+  Effect.runSync(decodeEvidenceRequest(value));
 
-const decodeMeasurementsJson = Schema.decodeResult(Schema.fromJsonString(PackageMeasurementsResponseSchema));
+const decodeBriefingEvidence = Schema.decodeEffect(Schema.fromJsonString(BriefingEvidenceSchema), { errors: 'all' });
 
 // Excess keys fail: the compact tarball summary must not carry per-file or changelog inventory.
-const decodeMeasurements = (text: string): PackageMeasurementsResponse => {
-  const result = decodeMeasurementsJson(text, { errors: 'all', onExcessProperty: 'error' });
+const decodeMeasurements = Schema.decodeEffect(Schema.fromJsonString(PackageMeasurementsResponseSchema), {
+  errors: 'all',
+  onExcessProperty: 'error',
+});
 
-  if (Result.isFailure(result)) throw new PackageEvidenceClientError('protocol');
+const ignoreCancellationFailure = Effect.catch(() => Effect.void);
 
-  return result.success;
-};
+const mapProtocolFailure = Effect.mapError(() => new PackageEvidenceClientError('protocol'));
 
-const cancelBody = async (response: PackageEvidenceResponse): Promise<void> => {
-  try {
-    await response.body?.cancel();
-  } catch {
-    // The original unavailable status is more useful than a cancellation failure.
-  }
-};
+const classifyComparisonFailure = Effect.catchCause((cause) => {
+  const error = Cause.squash(cause);
 
-const hasAcceptableContentLength = (response: PackageEvidenceResponse, maxBytes: number): boolean => {
-  const declaredLength = response.headers.get('content-length');
+  return Effect.fail(error instanceof PackageEvidenceClientError ? error : new PackageEvidenceClientError('transport'));
+});
 
-  if (declaredLength === null) return true;
-  const length = Number(declaredLength);
+const classifyMetadataFailure = Effect.catchCause((cause) => {
+  const error = Cause.squash(cause);
 
-  return Number.isFinite(length) && length >= 0 && length <= maxBytes;
-};
+  return Effect.fail(error instanceof PackageEvidenceClientError ? error : new PackageEvidenceClientError('protocol'));
+});
 
-const readBodyChunk = async (reader: PackageEvidenceBodyReader): Promise<Uint8Array | undefined> => {
-  let result: PackageEvidenceBodyReadResult;
+// Web Streams methods require their original receiver; these adapters keep native calls at that boundary.
+const cancelBody = (response: PackageEvidenceResponse) =>
+  Effect.tryPromise({
+    try: async () => await response.body?.cancel(),
+    catch: () => undefined,
+  }).pipe(ignoreCancellationFailure);
 
-  try {
-    result = await reader.read();
-  } catch {
-    throw new PackageEvidenceClientError('transport');
-  }
+const hasAcceptableContentLength = (response: PackageEvidenceResponse, maxBytes: number) =>
+  Effect.sync(() => response.headers.get('content-length')).pipe(
+    Effect.map((declaredLength) =>
+      Option.match(Option.fromNullishOr(declaredLength), {
+        onNone: () => true,
+        onSome: (value) => {
+          const length = Number(value);
+
+          return Number.isFinite(length) && EffectNumber.between(length, { minimum: 0, maximum: maxBytes });
+        },
+      }),
+    ),
+  );
+
+const decodeBodyChunk = Schema.decodeUnknownEffect(Schema.Uint8Array);
+
+const readBodyChunk = Effect.fnUntraced(function* (reader: PackageEvidenceBodyReader) {
+  const result = yield* Effect.tryPromise({
+    try: () => reader.read(),
+    catch: () => new PackageEvidenceClientError('transport'),
+  });
 
   if (result.done) return undefined;
 
-  if (!(result.value instanceof Uint8Array)) throw new PackageEvidenceClientError('protocol');
+  return yield* decodeBodyChunk(result.value).pipe(mapProtocolFailure);
+});
 
-  return result.value;
-};
-
-const cancelReader = async (reader: PackageEvidenceBodyReader): Promise<void> => {
-  try {
-    await reader.cancel();
-  } catch {
-    // Preserve the sanitized client error even if the stream cancellation itself fails.
-  }
-};
+const cancelReader = (reader: PackageEvidenceBodyReader) =>
+  Effect.tryPromise({
+    try: () => reader.cancel(),
+    catch: () => undefined,
+  }).pipe(ignoreCancellationFailure);
 
 const joinChunks = (chunks: readonly Uint8Array[], total: number): Uint8Array => {
+  // Typed-array allocation/copy is native; the fold retains borrowed chunks and writes each once.
   const bytes = new Uint8Array(total);
-  let offset = 0;
 
-  for (const chunk of chunks) {
+  Array.reduce(chunks, 0, (offset, chunk) => {
     bytes.set(chunk, offset);
-    offset += chunk.byteLength;
-  }
+
+    return offset + chunk.byteLength;
+  });
 
   return bytes;
 };
 
-const readResponseBody = async (body: PackageEvidenceResponseBody, maxBytes?: number): Promise<Uint8Array> => {
-  const reader = body.getReader();
+const readResponseBody = Effect.fnUntraced(function* (body: PackageEvidenceResponseBody, maxBytes?: number) {
+  const reader = yield* Effect.sync(() => body.getReader());
   const chunks: Uint8Array[] = [];
   let total = 0;
+  let done = false;
 
-  try {
-    while (true) {
-      const chunk = await readBodyChunk(reader);
+  const exit = yield* Effect.whileLoop({
+    while: () => !done,
+    body: () =>
+      Effect.gen(function* () {
+        const chunk = yield* readBodyChunk(reader);
 
-      if (chunk === undefined) break;
-      total += chunk.byteLength;
+        if (chunk === undefined) {
+          done = true;
 
-      if (maxBytes !== undefined && total > maxBytes) throw new PackageEvidenceClientError('protocol');
-      chunks.push(chunk);
-    }
+          return;
+        }
 
-    return joinChunks(chunks, total);
-  } catch (cause) {
-    await cancelReader(reader);
-    throw cause;
-  } finally {
-    reader.releaseLock();
-  }
-};
+        total += chunk.byteLength;
 
-const readText = async (response: PackageEvidenceResponse, maxBytes?: number): Promise<string> => {
-  if (maxBytes !== undefined && !hasAcceptableContentLength(response, maxBytes)) {
-    await cancelBody(response);
-    throw new PackageEvidenceClientError('protocol');
+        if (maxBytes !== undefined && total > maxBytes) {
+          return yield* Effect.fail(new PackageEvidenceClientError('protocol'));
+        }
+
+        // This run owns the builder, not the borrowed byte payloads.
+        chunks.push(chunk);
+      }),
+    step: () => {},
+  }).pipe(
+    Effect.map(() => joinChunks(chunks, total)),
+    Effect.exit,
+  );
+
+  if (Exit.isFailure(exit)) yield* cancelReader(reader);
+
+  // Unlike a merging finalizer, a release fault must replace an earlier read/protocol failure.
+  yield* Effect.sync(() => reader.releaseLock());
+
+  return yield* exit;
+});
+
+const readTextEffect = Effect.fnUntraced(function* (response: PackageEvidenceResponse, maxBytes?: number) {
+  if (maxBytes !== undefined && !(yield* hasAcceptableContentLength(response, maxBytes))) {
+    yield* cancelBody(response);
+
+    return yield* Effect.fail(new PackageEvidenceClientError('protocol'));
   }
 
   const body = response.body;
 
-  if (body === null) throw new PackageEvidenceClientError('protocol');
+  if (body === null) return yield* Effect.fail(new PackageEvidenceClientError('protocol'));
 
-  return new TextDecoder().decode(await readResponseBody(body, maxBytes));
-};
+  const bytes = yield* readResponseBody(body, maxBytes);
+
+  // Default Web TextDecoder replacement/BOM handling is the response-text integration contract.
+  return new TextDecoder().decode(bytes);
+});
 
 type EvidenceRequestHeaders = { 'content-type': 'application/json'; accept: 'application/json'; traceparent?: string };
 
-const requestEvidence = async (
+const requestEvidence = Effect.fnUntraced(function* (
   namespace: PackageEvidenceNamespace | undefined,
   path: PackageEvidencePath,
   rawRequest: PackageEvidenceRequest,
   traceContext?: TraceContext,
-): Promise<{ readonly request: PackageEvidenceRequest; readonly text: string }> => {
-  const request = decodePackageEvidenceRequest(rawRequest);
+) {
+  const request = yield* decodeEvidenceRequest(rawRequest);
 
-  if (namespace === undefined) throw new PackageEvidenceClientError('binding-unavailable');
+  if (namespace === undefined) return yield* Effect.fail(new PackageEvidenceClientError('binding-unavailable'));
 
-  try {
-    const objectId = namespace.idFromName(request.packageName);
-    const object = namespace.get(objectId);
-
+  return yield* Effect.gen(function* () {
+    // Namespace and fetch methods retain their platform receivers.
+    const objectId = yield* Effect.sync(() => namespace.idFromName(request.packageName));
+    const object = yield* Effect.sync(() => namespace.get(objectId));
     const headers: EvidenceRequestHeaders = { 'content-type': 'application/json', accept: 'application/json' };
 
     if (traceContext !== undefined) headers.traceparent = formatTraceparent(traceContext);
 
-    const response = await object.fetch(`https://package-evidence/${path}`, {
-      method: 'POST',
-      headers,
-      body: JSON.stringify(request),
+    const response = yield* Effect.tryPromise({
+      try: () =>
+        object.fetch(`https://package-evidence/${path}`, {
+          method: 'POST',
+          headers,
+          body: JSON.stringify(request),
+        }),
+      catch: (error) => error,
     });
 
     if (!response.ok) {
-      await cancelBody(response);
-      throw new PackageEvidenceClientError('upstream', response.status);
+      yield* cancelBody(response);
+
+      return yield* Effect.fail(new PackageEvidenceClientError('upstream', response.status));
     }
 
     const maxBytes = path === 'briefing-evidence' ? BRIEFING_EVIDENCE_MAX_BYTES : undefined;
+    const text = yield* readTextEffect(response, maxBytes);
 
-    return { request, text: await readText(response, maxBytes) };
-  } catch (error) {
-    if (error instanceof PackageEvidenceClientError) throw error;
-    throw new PackageEvidenceClientError('transport');
-  }
-};
+    return { request, text };
+  }).pipe(classifyComparisonFailure);
+});
 
-export async function getPackageMeasurements(
+// Effect 4 runPromise rejects with the original failure/defect, preserving the public Promise error contract.
+export function getPackageMeasurements(
   namespace: PackageEvidenceNamespace | undefined,
   request: PackageEvidenceRequest,
   traceContext?: TraceContext,
 ): Promise<PackageMeasurementsResponse> {
-  const { request: decodedRequest, text } = await requestEvidence(namespace, 'measurements', request, traceContext);
-  const measurements = decodeMeasurements(text);
+  return Effect.runPromise(
+    Effect.gen(function* () {
+      const { request: decodedRequest, text } = yield* requestEvidence(
+        namespace,
+        'measurements',
+        request,
+        traceContext,
+      );
 
-  if (measurements.packageName !== decodedRequest.packageName) throw new PackageEvidenceClientError('protocol');
+      const measurements = yield* decodeMeasurements(text).pipe(mapProtocolFailure);
 
-  if (isExactSemver(decodedRequest.from) && measurements.from.version !== decodedRequest.from) {
-    throw new PackageEvidenceClientError('protocol');
-  }
+      if (measurements.packageName !== decodedRequest.packageName) {
+        return yield* Effect.fail(new PackageEvidenceClientError('protocol'));
+      }
 
-  if (isExactSemver(decodedRequest.to) && measurements.to.version !== decodedRequest.to) {
-    throw new PackageEvidenceClientError('protocol');
-  }
+      if (isExactSemver(decodedRequest.from) && measurements.from.version !== decodedRequest.from) {
+        return yield* Effect.fail(new PackageEvidenceClientError('protocol'));
+      }
 
-  return measurements;
+      if (isExactSemver(decodedRequest.to) && measurements.to.version !== decodedRequest.to) {
+        return yield* Effect.fail(new PackageEvidenceClientError('protocol'));
+      }
+
+      return measurements;
+    }),
+  );
 }
 
-export async function getBriefingEvidence(
+export function getBriefingEvidence(
   namespace: PackageEvidenceNamespace | undefined,
   request: PackageEvidenceRequest,
   traceContext?: TraceContext,
 ): Promise<BriefingEvidence> {
-  const { text } = await requestEvidence(namespace, 'briefing-evidence', request, traceContext);
-  const evidence = decodeBriefingEvidence(text);
+  return Effect.runPromise(
+    Effect.gen(function* () {
+      const { text } = yield* requestEvidence(namespace, 'briefing-evidence', request, traceContext);
 
-  if (evidence.packageName !== request.packageName) throw new PackageEvidenceClientError('protocol');
+      const evidence = yield* decodeBriefingEvidence(text).pipe(mapProtocolFailure);
 
-  if (isExactSemver(request.from) && evidence.from !== request.from) throw new PackageEvidenceClientError('protocol');
+      // Briefing identity intentionally uses the original selectors, not the decoded request.
+      if (evidence.packageName !== request.packageName) {
+        return yield* Effect.fail(new PackageEvidenceClientError('protocol'));
+      }
 
-  if (isExactSemver(request.to) && evidence.to !== request.to) throw new PackageEvidenceClientError('protocol');
+      if (isExactSemver(request.from) && evidence.from !== request.from) {
+        return yield* Effect.fail(new PackageEvidenceClientError('protocol'));
+      }
 
-  return evidence;
+      if (isExactSemver(request.to) && evidence.to !== request.to) {
+        return yield* Effect.fail(new PackageEvidenceClientError('protocol'));
+      }
+
+      return evidence;
+    }),
+  );
 }
 
-export async function getPackageMetadata(
+export function getPackageMetadata(
   namespace: PackageEvidenceNamespace | undefined,
   packageName: string,
 ): Promise<ParsedPackageMetadata> {
-  Schema.decodeUnknownSync(PackageNameSchema)(packageName);
+  return Effect.runPromise(
+    Effect.gen(function* () {
+      // Keep raw schema rejection before binding selection and outside the protocol catch.
+      // Validation does not replace the original package name used for routing and identity.
+      yield* decodePackageName(packageName);
 
-  if (namespace === undefined) throw new PackageEvidenceClientError('binding-unavailable');
+      if (namespace === undefined) return yield* Effect.fail(new PackageEvidenceClientError('binding-unavailable'));
 
-  try {
-    const object = namespace.get(namespace.idFromName(packageName));
+      return yield* Effect.gen(function* () {
+        const object = yield* Effect.sync(() => namespace.get(namespace.idFromName(packageName)));
 
-    const response = await object.fetch('https://package-evidence/metadata', {
-      method: 'POST',
-      headers: { 'content-type': 'application/json', accept: 'application/json' },
-      body: JSON.stringify({ packageName }),
-    });
+        const response = yield* Effect.tryPromise({
+          try: () =>
+            object.fetch('https://package-evidence/metadata', {
+              method: 'POST',
+              headers: { 'content-type': 'application/json', accept: 'application/json' },
+              body: JSON.stringify({ packageName }),
+            }),
+          catch: (error) => error,
+        });
 
-    if (!response.ok) {
-      await cancelBody(response);
-      throw new PackageEvidenceClientError('upstream', response.status);
-    }
+        if (!response.ok) {
+          yield* cancelBody(response);
 
-    const metadata = Schema.decodeUnknownSync(Schema.fromJsonString(ParsedPackageMetadataSchema))(
-      await readText(response),
-    );
+          return yield* Effect.fail(new PackageEvidenceClientError('upstream', response.status));
+        }
 
-    if (metadata.name !== packageName) throw new PackageEvidenceClientError('protocol');
+        const text = yield* readTextEffect(response);
+        const metadata = yield* decodeMetadata(text);
 
-    return metadata;
-  } catch (error) {
-    if (error instanceof PackageEvidenceClientError) throw error;
-    throw new PackageEvidenceClientError('protocol');
-  }
+        if (metadata.name !== packageName) return yield* Effect.fail(new PackageEvidenceClientError('protocol'));
+
+        return metadata;
+      }).pipe(classifyMetadataFailure);
+    }),
+  );
 }

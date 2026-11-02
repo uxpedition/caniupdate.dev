@@ -1,4 +1,4 @@
-import { Effect, Schema } from 'effect';
+import { Effect, Schema, String } from 'effect';
 import { HttpClient } from 'effect/http';
 
 import { PackageTarballSchema, type PackageTarball } from '../../../shared/comparison/evidence/tarball.defs';
@@ -7,21 +7,31 @@ import { getPackageTarball } from '../../httpDependencies/npm/tarball';
 import { analyzeInstallScripts } from '../installScripts/analyze';
 import { cacheKey, runCached } from './cacheLookup';
 import { toPackageEvidenceFailure, type PackageEvidenceFailure } from './errors';
-import type { ComparisonEvidenceServices } from './services';
+import type { ComparisonEvidenceCacheOptions, ComparisonEvidenceServices } from './services';
 
-const ARCHIVE_INSPECTOR_REVISION = 'archive-inspector-v4-install-analysis-v4';
+const ARCHIVE_INSPECTOR_REVISION = 'archive-inspector-v4-install-analysis-v5';
+
+const tarballCacheOptions: ComparisonEvidenceCacheOptions<PackageTarball> = {
+  ttlMs: null,
+  cacheable: (value) => !String.Equivalence(value.status, 'unavailable'),
+  isValid: Schema.is(PackageTarballSchema),
+};
+
+const checkTarballUrl = Effect.map(
+  (parsed: URL) =>
+    String.Equivalence(parsed.origin, 'https://registry.npmjs.org') &&
+    String.Equivalence(parsed.username, '') &&
+    String.Equivalence(parsed.password, '') &&
+    String.Equivalence(parsed.hash, ''),
+);
+
+const rejectInvalidTarballUrl = Effect.catch(() => Effect.succeed(false));
+
+const mapEvidenceFailure = Effect.mapError(toPackageEvidenceFailure);
 
 const safeTarballUrl = (url: string): Effect.Effect<boolean> =>
-  Effect.try(() => new URL(url)).pipe(
-    Effect.map(
-      (parsed) =>
-        parsed.origin === 'https://registry.npmjs.org' &&
-        parsed.username === '' &&
-        parsed.password === '' &&
-        parsed.hash === '',
-    ),
-    Effect.catch(() => Effect.succeed(false)),
-  );
+  // URL construction remains lazy and input-owned; only its fixed operators are shared.
+  Effect.try(() => new URL(url)).pipe(checkTarballUrl, rejectInvalidTarballUrl);
 
 const withArchiveAdmission = (
   manifest: RegistryVersionManifest,
@@ -29,7 +39,7 @@ const withArchiveAdmission = (
 ): Effect.Effect<PackageTarball, PackageEvidenceFailure, HttpClient.HttpClient> => {
   const inspect = getPackageTarball(manifest, (files, sources) =>
     analyzeInstallScripts(manifest.scripts ?? {}, files, sources),
-  ).pipe(Effect.mapError(toPackageEvidenceFailure));
+  ).pipe(mapEvidenceFailure);
 
   const admission = services?.archiveAdmission;
 
@@ -46,7 +56,7 @@ export const cachedTarball = Effect.fnUntraced(function* (
     validUrl
       ? withArchiveAdmission(manifest, services)
       : getPackageTarball(manifest, (files, sources) => analyzeInstallScripts(manifest.scripts ?? {}, files, sources))
-  ).pipe(Effect.mapError(toPackageEvidenceFailure));
+  ).pipe(mapEvidenceFailure);
 
   if (services?.cache === undefined || !validUrl) return yield* inspect;
 
@@ -63,10 +73,6 @@ export const cachedTarball = Effect.fnUntraced(function* (
     }),
     inspect,
     services,
-    {
-      ttlMs: null,
-      cacheable: (value) => value.status !== 'unavailable',
-      isValid: Schema.is(PackageTarballSchema),
-    },
+    tarballCacheOptions,
   ).pipe(Effect.map((value) => ({ ...value, url: manifest.dist.tarball })));
 });

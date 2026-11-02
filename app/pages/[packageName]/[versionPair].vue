@@ -6,13 +6,16 @@ import type { TraceContext } from '#shared/telemetry/traceContext.defs';
 import ComparisonDetails from '~/components/comparison/ComparisonDetails.vue';
 import LoadingMessage from '~/components/element/LoadingMessage.vue';
 import { openComparisonPage } from '~/composables/comparisonPageTelemetry';
-import { isComparisonRouteParams } from '~/composables/comparisonRouteParams';
+import {
+  comparisonPageTitle,
+  isComparisonPage,
+  validateComparisonRouteParams,
+} from '~/composables/comparisonRouteShell';
 import { useComparisonRoute } from '~/composables/useComparisonRoute';
 
 definePageMeta({
   layout: 'site',
-  validate: (route) =>
-    isComparisonRouteParams(route.params) || { statusCode: 400, statusMessage: 'Invalid comparison route' },
+  validate: (route) => validateComparisonRouteParams(route.params),
 });
 
 const route = useRoute();
@@ -25,14 +28,15 @@ const pageTraceContext = ref<TraceContext>();
 const { packageName, fromVersion, toVersion } = useComparisonRoute();
 
 useSeoMeta({
-  title: computed(() => `${packageName.value} ${fromVersion.value} -> ${toVersion.value} · Can I Update?`),
+  title: computed(() => comparisonPageTitle(packageName.value, fromVersion.value, toVersion.value)),
 });
 
+// Vue owns client-only registration, path observation and the synchronous callback/error phase.
 if (import.meta.client) {
   watch(
     () => route.path,
     () => {
-      if (route.name === 'packageName-versionPair') {
+      if (isComparisonPage(route.name)) {
         pageTraceContext.value = openComparisonPage(telemetry);
       }
     },

@@ -1,12 +1,18 @@
 <script setup lang="ts">
 import { ChevronDown } from '@lucide/vue';
-import { Array as EffectArray, Match, Record } from 'effect';
+import { Array as EffectArray, Equal, Number as Num, Predicate } from 'effect';
 import { computed } from 'vue';
 
 import type { PackageDeclarationsResponse, PackageMeasurementsResponse } from '#shared/comparison/comparison.defs';
 import RowHelp from '~/components/comparison/RowHelp.vue';
 
-import { installActionLabels, matchingInstallMeasurements } from './installScripts';
+import {
+  installActions,
+  installCommandChanges,
+  installVersions,
+  matchingInstallMeasurements,
+  type InstallVersionReaders,
+} from './installScripts';
 import InstallScriptVersion from './InstallScriptVersion.vue';
 
 const props = defineProps<{
@@ -20,52 +26,19 @@ defineEmits<{ toggle: [] }>();
 
 const measured = computed(() => matchingInstallMeasurements(props.declarations, props.measurements));
 
-const versions = computed(() =>
-  EffectArray.map(
-    [
-      { declared: props.declarations.from, analysis: measured.value?.from.installAnalysis },
-      { declared: props.declarations.to, analysis: measured.value?.to.installAnalysis },
-    ],
-    (version) => {
-      const count = Record.size(version.declared.installScriptCommands);
+const versionReaders: InstallVersionReaders = {
+  declared: (side) => props.declarations[side],
+  analysis: (side) => measured.value?.[side].installAnalysis,
+  unavailable: () => props.unavailable,
+};
 
-      return {
-        ...version,
-        commandLabel: count ? `${count} install ${count === 1 ? 'script' : 'scripts'}` : 'None declared',
-        implicit: EffectArray.some(version.analysis?.scripts ?? [], (script) => script.origin === 'implicit'),
-        coverage: Match.value(version.analysis?.status).pipe(
-          Match.when('partial', () => 'Code partly checked'),
-          Match.when('unavailable', () => 'Code check unavailable'),
-          Match.orElse(() => (props.unavailable ? 'Code check unavailable' : 'Checking code…')),
-        ),
-      };
-    },
-  ),
-);
+const versions = computed(() => installVersions(versionReaders));
 
-const commandChanges = computed(() => {
-  const changes = props.declarations.comparison.installScripts;
-
-  return EffectArray.reduce(changes, { added: 0, removed: 0, changed: 0, total: changes.length }, (counts, change) => {
-    counts[change.kind]++;
-
-    return counts;
-  });
-});
+const commandChanges = computed(() => installCommandChanges(props.declarations.comparison.installScripts));
 
 const implementation = computed(() => measured.value?.comparison.installImplementation);
 
-const actions = computed(() =>
-  EffectArray.map(versions.value, ({ analysis }) =>
-    EffectArray.join(
-      EffectArray.map(
-        EffectArray.dedupe(EffectArray.map(analysis?.findings ?? [], ({ kind }) => kind)),
-        (kind) => installActionLabels[kind],
-      ),
-      ' · ',
-    ),
-  ),
-);
+const actions = computed(() => installActions(versions.value));
 </script>
 
 <template>
@@ -100,14 +73,14 @@ const actions = computed(() =>
       :key="index"
       class="border-b border-border/55 px-4 py-[15px] align-top wrap-anywhere max-[700px]:px-2 max-[700px]:py-3.5"
     >
-      <p :class="index === 0 ? 'text-muted-foreground' : 'font-medium'">
+      <p :class="Num.Equivalence(index, 0) ? 'text-muted-foreground' : 'font-medium'">
         {{ version.commandLabel }}
       </p>
       <p v-if="version.implicit" class="mt-1 text-[11px] text-muted-foreground">npm may build native code</p>
       <p v-if="actions[index]?.length" class="mt-2 text-[11px] leading-[1.7] text-muted-foreground">
         {{ actions[index] }}
       </p>
-      <p v-if="version.analysis?.status !== 'available'" class="mt-1 text-[11px] text-muted-foreground">
+      <p v-if="!Equal.equals(version.analysis?.status, 'available')" class="mt-1 text-[11px] text-muted-foreground">
         {{ version.coverage }}
       </p>
     </td>
@@ -124,17 +97,20 @@ const actions = computed(() =>
         <p v-else>Declared install commands unchanged.</p>
         <p v-if="implementation?.changedFiles.length" class="mt-2">
           {{
-            commandChanges.total
+            Predicate.isTruthy(commandChanges.total)
               ? 'Files used by the install code changed:'
               : 'The commands stayed the same, but files they use changed:'
           }}
           <span class="font-mono wrap-anywhere">{{ EffectArray.join(implementation.changedFiles, ', ') }}</span
           >.
         </p>
-        <p v-else-if="implementation?.status === 'available'" class="mt-2 text-muted-foreground">
+        <p v-else-if="Equal.equals(implementation?.status, 'available')" class="mt-2 text-muted-foreground">
           No content changes found in files followed in both versions.
         </p>
-        <p v-if="implementation && implementation.status !== 'available'" class="mt-2 text-muted-foreground">
+        <p
+          v-if="implementation && !Equal.equals(implementation.status, 'available')"
+          class="mt-2 text-muted-foreground"
+        >
           Code comparison incomplete. Some calls may be missing.
         </p>
       </div>

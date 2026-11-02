@@ -1,24 +1,23 @@
 <script setup lang="ts">
 import { ChevronDown } from '@lucide/vue';
+import { computed } from 'vue';
 
 import type { BriefingSource } from '#shared/comparison/briefing/briefing.defs';
-import { citationAnchorId } from '~/pages/[packageName]/comparisonCitations';
+
+import { evidenceRows } from './briefingPresentation';
 
 // The response reports packed sources in packet order, so the numbers the briefing cites ascend down this list.
 const props = defineProps<{
   sources: readonly BriefingSource[];
 }>();
+
+const rows = computed(() => evidenceRows(props.sources));
 </script>
 
 <template>
   <section v-if="props.sources.length" class="mt-6 min-w-0" aria-label="Evidence index">
     <ol class="list-none p-0">
-      <li
-        v-for="source in props.sources"
-        :id="source.id.startsWith('comparison.') ? undefined : citationAnchorId(source.id)"
-        :key="source.id"
-        class="scroll-mt-16"
-      >
+      <li v-for="{ source, anchorId } in rows" :id="anchorId" :key="source.id" class="scroll-mt-16">
         <details class="group/source">
           <summary
             class="cursor-pointer list-none py-3 text-xs leading-[1.5] wrap-anywhere focus-visible:outline-2 focus-visible:outline-offset-[3px] focus-visible:outline-ring [&::-webkit-details-marker]:hidden"

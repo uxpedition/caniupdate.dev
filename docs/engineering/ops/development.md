@@ -6,7 +6,7 @@ For remote environments, see [deployment](deployment.md). For verification evide
 
 ## What do I need to contribute?
 
-Use Node 26, pinned in [`.node-version`](../../../.node-version), and Nub 0.9.6, pinned by the [`packageManager` field](../../../package.json). Run project scripts through Nub.
+Use Node 26, pinned in [`.node-version`](../../../.node-version), and [Nub 0.9.7](https://github.com/nubjs/nub/releases/tag/v0.9.7), pinned by the [`packageManager` field](../../../package.json). Run project scripts through Nub.
 
 ```bash
 nub ci
@@ -208,17 +208,21 @@ Jobs use a pinned Node image, Nub from the `packageManager` pin, and `nub ci`. T
 ### Dependency download cache
 
 The [shared bootstrap](../../../scripts/deploy/ci-bootstrap.yml) sets `npm_config_store_dir` to
-`$CI_PROJECT_DIR/.cache/nub/store`. Nub 0.9.6 uses this supported `storeDir` setting for its
-[content-addressed package store](https://github.com/nubjs/nub/blob/v0.9.6/vendor/aube/crates/aube-store/src/lib.rs).
-This is not npm's cache. Nub's separate `NUB_CACHE_DIR` controls metadata and policy caches, not downloaded package contents.
+`$CI_PROJECT_DIR/.cache/nub/store`. Nub 0.9.7 uses this supported `storeDir` setting for its
+[content-addressed package store](https://github.com/nubjs/nub/blob/v0.9.7/vendor/aube/crates/aube-store/src/lib.rs).
+This is not npm's cache. Nub's separate
+[`NUB_CACHE_DIR` setting](https://github.com/nubjs/nub/blob/v0.9.7/crates/nub-cli/src/pm_engine/mod.rs#L2793-L2816)
+controls the package-manager cache, including metadata and materialized package trees, not the downloaded-file store.
 
 GitLab saves only `store/v1/files/` and `store/v1/index/`: downloaded package files and their integrity-keyed indices.
 It does not save `node_modules`, linked or built packages, Nuxt output, browser binaries, runtime state, configuration,
 or credentials. Every job still runs `nub ci`, including lifecycle scripts, patch application, and Nub's normal
 integrity checks. Before installing, bootstrap runs
-[`nub store status`](https://github.com/nubjs/nub/blob/v0.9.6/vendor/aube/docs/cli/store/status.md) to verify every indexed
+[`nub store status`](https://github.com/nubjs/nub/blob/v0.9.7/vendor/aube/docs/cli/store/status.md) to verify every indexed
 file's BLAKE3 hash. If validation fails, bootstrap discards both cached directories and lets `nub ci` download them again.
-This is necessary because Nub 0.9.6's warm install samples stored files rather than checking every file.
+This is necessary because Nub 0.9.7's
+[warm index lookup checks one file's metadata](https://github.com/nubjs/nub/blob/v0.9.7/vendor/aube/crates/aube-store/src/index.rs#L150-L188),
+not every file's contents.
 The cache is optional, not an install artifact; installation failures still fail the job without a retry.
 
 Only `build-smoke` uploads a cache, after success. All other bootstrapped jobs, including deployment and browser child
@@ -234,8 +238,9 @@ suspect cache. No fallback keys are configured. Keep GitLab's
 `cache:unprotect`, and do not configure `CACHE_FALLBACK_KEY`. Ref isolation keeps maintainer-started MR caches separate
 from `main` even when GitLab assigns both its protected suffix.
 
-Nub 0.9.6 indices contain absolute store paths. A cache restored under a different checkout path can miss and download
-packages again; it is not a portable installed dependency tree. Do not rewrite those indices or cache linked packages to
+Nub 0.9.7 [indices contain absolute store paths](https://github.com/nubjs/nub/blob/v0.9.7/vendor/aube/crates/aube-store/src/index.rs#L8-L20).
+A cache restored under a different checkout path can miss and download packages again; it is not a portable installed
+dependency tree. Do not rewrite those indices or cache linked packages to
 work around this. Confirm reuse in GitLab job logs and compare cache transfer time with install time before broadening
 the policy. Local timings do not establish runner-minute savings. Shared runner storage or distributed caching is a
 [GitLab runner prerequisite](https://docs.gitlab.com/ci/caching/#good-caching-practices), not something this repository
@@ -248,6 +253,10 @@ The required `quality` job checks `CI_MERGE_REQUEST_TITLE` with `nub run commitl
 After editing a title, start a new pipeline from the MR's **Pipelines → Run pipeline** action before merging. A title edit alone does not trigger an [MR pipeline](https://docs.gitlab.com/ci/pipelines/merge_request_pipelines/). A passing pipeline validates the title supplied to that pipeline, not later title edits. Keep the final squash commit subject consistent with the validated title.
 
 The test job uses four Vitest workers. The [sequencer](../../../test/realAlarm.sequencer.ts) starts the two real-time alarm guards first. Other suites share a fresh Worker bundle and use test-only clock control. Keep suite discovery, isolated storage/runtimes, and native scheduling guards intact when changing test scheduling.
+
+The metadata concurrency test waits until both requests have entered the real cache loader before releasing the
+provider response. Its test-only Worker entrypoint reports cache entry through Miniflare's intercepted outbound
+requests. No diagnostic endpoint is deployed. Fixed delays cannot guarantee that two requests overlap at the cache.
 
 Required gates cover:
 
@@ -354,6 +363,8 @@ The pinned Miniflare 5 alpha types import Zod, but its published runtime depende
 
 Worker `.workerd.unit.ts`, `workers/briefing/jobs.unit/`, and `sockets.unit/` suites exercise real Miniflare/workerd storage, queues, sockets, and restarts.
 
+The [evidence-cache harness](../../../workers/evidence/test/cache.harness.ts) builds its fixture lazily. The first test's explicit integration timeout includes bundling and workerd startup; it is not a cache-operation performance limit.
+
 Briefing [global setup](../../../workers/briefing/test/workerBundle.globalSetup.ts) builds once per test run with pinned Wrangler. It passes the temporary directory through Vitest's [provide/inject contract](https://vitest.dev/config/globalsetup.html). Each suite loads those unchanged modules; its fixtures still own the Miniflare runtimes and data lifetimes. These do not become shared global state.
 
 Watch reruns rebuild before tests start. Even focused pure-unit runs pay this fixed build cost.
@@ -378,6 +389,32 @@ The homepage footer reaches the bottom of the viewport when content fits. Shorte
 
 After a successful comparison, the shared form moves from the homepage to the navigation header and resets for another search. On compact screens it wraps to a second header row. In-app home links and browser Back animate it home; Forward animates it into the header again.
 
+Form option and selection calculations use synchronous Effect data utilities. Distribution tags keep their own-key order,
+followed by releases in metadata order, including duplicates and semver ties. Tags and releases use separate
+selection identities. The target defaults to `latest` when that tag is present, otherwise the first metadata
+release; it does not independently choose the highest release. Missing metadata, a different package, or no
+default candidate leaves the current target alone.
+
+After hydration, check package search and selection, package changes, and form reset in Chromium and Firefox.
+Use a fixture whose `latest` tag is below the highest release. Check that the target list includes the selected
+minimum release and equal-precedence releases, excludes older releases, and separates surviving tags from
+releases. Raising the minimum clears a target that no longer appears. With no source selection, the target
+uses the original list. Target invalidation watches only the resolved source version. A metadata refresh
+that leaves that version unchanged does not add a target reset. Vue Query still owns metadata,
+and the shared draft still owns selections.
+
+Version controls are disabled while metadata is fetching, absent, or has no options. Their placeholder shows
+“Loading…” before considering a metadata error, then “Unavailable” for an error, otherwise “—”.
+Retained options remain usable after a failed refresh. Missing selection keys resolve to no version;
+declared empty version strings remain present. Compare requires only a non-null package and two resolved
+versions, so selecting the same release on both sides remains eligible.
+
+Version-picker search is synchronous. It trims the search term and ignores case in labels and descriptions.
+Numeric searches use the numeric segments of each field, including prerelease numbers. Results put prefixes
+first, then matches after a dot or hyphen, then other substrings. Each group keeps its original order and
+duplicate entries. Empty searches return the original options. When changing search calculations, check
+these cases and selecting a result in Chromium and Firefox after hydration.
+
 On homepage load or reload, the form fades in and rises 12 px over 400 ms after a 60 ms delay. That intro does not replay on in-app return. The product explanation and homepage footer use the same fade and rise on initial load and every return home, including browser Back and the logo link. The hero enters on initial load and return home. All entry and form-relocation animations honor reduced-motion preferences.
 
 On comparison-page entry, the navigation header and footer use the content's 180 ms fade and 16 px rise after a 120 ms delay. The site layout owns these shared transition styles. Other site pages do not animate their header or footer on load.
@@ -394,7 +431,13 @@ Above each dependency table pair, a padded summary bar with a muted background c
 
 Expanded blocks with background colors use the same 6 px corner radius as the AI notes and dependency tables. This includes the dependency changes bar.
 
-Hover over, click, tap, or focus and press Enter on a nonzero updated count to see each updated dependency and its old and new declared version ranges. Each dependency appears on its own line. Links compare the lowest published release matching each range on the current site. Package metadata loads when the panel opens. If metadata is unavailable or a range has no matching release, the row explains why no link is available. The panel supports keyboard navigation and Escape to close.
+Hover over, click, tap, or focus and press Enter on a nonzero updated count to see each dependency and
+its old and new declared ranges. Each dependency appears on its own line. The panel supports keyboard
+navigation and Escape to close.
+
+Links resolve the lowest published release matching each range when activated. Opening the panel does
+not fetch package metadata. The resolver reports unavailable metadata or an unmatched range instead of
+inventing a comparison. These remain ordinary links, including when copied or opened in a new tab.
 
 Removed and added counts open separate panels. Removed entries show the old declared range; added entries show the new range. Zero counts are plain text and do not open a panel.
 

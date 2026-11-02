@@ -4,22 +4,14 @@ import { computed } from 'vue';
 import type { DeclaredPackageVersion } from '#shared/comparison/comparison.defs';
 import RowViewport from '~/components/comparison/RowViewport.vue';
 
+import { dependencyRows } from './dependencyPresentation';
+
 const props = defineProps<{
   version: DeclaredPackageVersion;
   peers: boolean;
 }>();
 
-const entries = computed(() => {
-  const requirements = props.peers
-    ? props.version.peerDependencies
-    : { ...props.version.dependencies, ...props.version.optionalDependencies };
-
-  const optional = new Set(props.peers ? props.version.optionalPeers : Object.keys(props.version.optionalDependencies));
-
-  return Object.entries(requirements)
-    .sort(([left], [right]) => left.localeCompare(right))
-    .map(([name, range]) => ({ name, range, optional: optional.has(name) }));
-});
+const entries = computed(() => dependencyRows(props.version, props.peers));
 </script>
 
 <template>

@@ -1,5 +1,16 @@
 import redact from '@pinojs/redact';
-import { Context, Predicate, References, Schema } from 'effect';
+import {
+  Array as Arr,
+  Context,
+  flow,
+  Match,
+  Number as Num,
+  Predicate,
+  Record as Rec,
+  References,
+  Schema,
+  String as Str,
+} from 'effect';
 
 import {
   HexSpanIdSchema,
@@ -99,16 +110,18 @@ const validators = {
   resultCount: Schema.is(TelemetryCountBucketSchema),
 };
 
-const isApplicationKey = (key: string): key is keyof typeof validators => Object.hasOwn(validators, key);
+const isApplicationKey = (key: string): key is keyof typeof validators =>
+  Rec.has<string, Predicate.Predicate<unknown>>(validators, key);
+
+const projectApplicationField = Match.fn((key: string, _text: string) => key).pipe(
+  Match.when(isErrorAttributeKey, (errorKey, _key, text) => sanitizeErrorAttribute(errorKey, text)),
+  Match.when(isApplicationKey, (applicationKey, _key, text) => (validators[applicationKey](text) ? text : undefined)),
+  Match.orElse(() => undefined),
+);
 
 /** The same allowlist gates console, native OTLP and bounded public ingress. No free-text scanning. */
-export const sanitizeApplicationField = <Value>(key: string, value: Value): string | undefined => {
-  if (!Predicate.isString(value)) return undefined;
-
-  if (isErrorAttributeKey(key)) return sanitizeErrorAttribute(key, value);
-
-  return isApplicationKey(key) && validators[key](value) ? value : undefined;
-};
+export const sanitizeApplicationField = <Value>(key: string, value: Value): string | undefined =>
+  Predicate.isString(value) ? projectApplicationField(key, value) : undefined;
 
 // Remove whole sensitive fields; nested objects stay opaque and are excluded by the scalar allowlist.
 // Wildcard paths would clone unknown payloads and inspect their getters before projection.
@@ -129,23 +142,38 @@ const removeSensitiveFields = redact({
   serialize: false,
 });
 
-export const sanitizeApplicationAnnotations = (
-  input: Context.Service.Shape<typeof References.CurrentLogAnnotations>,
-) => {
-  const stripped = removeSensitiveFields(input);
-  const output: Partial<Record<keyof typeof validators | ErrorAttributeKey, string>> = {};
+type ApplicationAnnotations = Partial<Record<keyof typeof validators | ErrorAttributeKey, string>>;
 
-  if (Predicate.isString(stripped)) return output;
+const appendAnnotation = (output: ApplicationAnnotations, [key, raw]: [string, unknown]): ApplicationAnnotations => {
+  const value = sanitizeApplicationField(key, raw);
 
-  for (const [key, raw] of Object.entries(stripped)) {
-    const value = sanitizeApplicationField(key, raw);
-
-    if (value !== undefined && (isApplicationKey(key) || isErrorAttributeKey(key))) output[key] = value;
-  }
+  if (value !== undefined && (isApplicationKey(key) || isErrorAttributeKey(key))) output[key] = value;
 
   return output;
 };
 
+const projectAnnotations = Match.type<string | Context.Service.Shape<typeof References.CurrentLogAnnotations>>().pipe(
+  Match.when(Predicate.isString, (): ApplicationAnnotations => ({})),
+  Match.orElse((stripped) =>
+    // Snapshot all getters before sanitization; Record.toEntries also keeps keys deleted/hidden during reads.
+    Arr.reduce(Object.entries(stripped), {} satisfies ApplicationAnnotations, appendAnnotation),
+  ),
+);
+
+export const sanitizeApplicationAnnotations = (input: Context.Service.Shape<typeof References.CurrentLogAnnotations>) =>
+  projectAnnotations(removeSensitiveFields(input));
+
+const finiteOrZero = Match.type<number>().pipe(
+  Match.when(Schema.is(Schema.Number.check(Schema.isFinite())), (value) => value),
+  Match.orElse(() => 0),
+);
+
 /** Timings/counters use bounded decimal strings in every representation. */
-export const telemetryDecimal = (value: number): string =>
-  String(Math.min(9_999_999_999, Math.max(0, Math.round(Number.isFinite(value) ? value : 0))));
+export const telemetryDecimal = flow(
+  finiteOrZero,
+  Num.round(0),
+  Num.max(0),
+  Num.min(9_999_999_999),
+  // Scalar constructor conversion preserves decimal spelling without locale formatting.
+  Str.String,
+);

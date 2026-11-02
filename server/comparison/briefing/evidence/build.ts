@@ -1,3 +1,5 @@
+import { Array, Iterable, Match, MutableHashSet, Number, Predicate, String } from 'effect';
+
 import type {
   BriefingEvidence,
   BriefingInput,
@@ -16,25 +18,46 @@ const MAX_GAP_BYTES = 512;
 
 const textEncoder = new TextEncoder();
 
+// TextEncoder owns UTF-8 replacement of lone surrogates; iteration retains the original code units.
 const byteLength = (value: string): number => textEncoder.encode(value).byteLength;
 
 const boundedGap = (value: string): string => {
-  if (byteLength(value) <= MAX_GAP_BYTES) return value;
-  let bytes = 0;
-  let end = 0;
-
-  for (const character of value) {
-    const size = byteLength(character);
-
-    if (bytes + size > MAX_GAP_BYTES) break;
-    bytes += size;
-    end += character.length;
+  // UTF-8 uses at least one byte per UTF-16 code unit, so whole encoding stays bounded.
+  if (
+    Number.isLessThanOrEqualTo(String.length(value), MAX_GAP_BYTES) &&
+    Number.isLessThanOrEqualTo(byteLength(value), MAX_GAP_BYTES)
+  ) {
+    return value;
   }
 
-  return value.slice(0, end);
+  let bytes = 0;
+
+  const prefix = Iterable.takeWhile(value, (character) => {
+    const size = byteLength(character);
+
+    if (bytes + size > MAX_GAP_BYTES) return false;
+    bytes += size;
+
+    return true;
+  });
+
+  const end = Iterable.reduce(prefix, 0, (length, character) => length + character.length);
+
+  return String.takeLeft(value, end);
 };
 
-const unique = (values: readonly string[]): string[] => [...new Set(values.filter((value) => value.length > 0))];
+const unique = (values: readonly string[]): string[] => {
+  const seen = MutableHashSet.empty<string>();
+
+  return Array.fromIterable(
+    Iterable.filter(values, (value) => {
+      if (String.isEmpty(value) || MutableHashSet.has(seen, value)) return false;
+      MutableHashSet.add(seen, value);
+
+      return true;
+    }),
+  );
+};
 
 const registryManifestUrl = (packageName: string, version: string): string =>
   `https://registry.npmjs.org/${encodeURIComponent(packageName)}/${encodeURIComponent(version)}`;
@@ -71,35 +94,46 @@ export type AdvisoryComparisonEvidence = Pick<AdvisoryComparison, 'status' | 'co
 };
 
 function advisoryUrls(comparison: PackageComparison): string[] {
-  const groups: readonly AdvisoryGroup[] = [
-    ...comparison.advisories.fromOnly,
-    ...comparison.advisories.both,
-    ...comparison.advisories.toOnly,
-    ...comparison.advisories.uncertain,
-  ];
+  const { fromOnly, both, toOnly, uncertain } = comparison.advisories;
+  const seen = MutableHashSet.empty<string>();
 
-  return unique(groups.flatMap((group) => [...group.from, ...group.to].map(({ url }) => url)));
+  const groups = Iterable.flatten<AdvisoryGroup>([fromOnly, both, toOnly, uncertain]);
+  const records = Iterable.flatMap(groups, ({ from, to }) => Iterable.appendAll(from, to));
+  const urls = Iterable.map(records, ({ url }) => url);
+
+  return Array.fromIterable(
+    Iterable.filter(urls, (url) => {
+      if (String.isEmpty(url) || MutableHashSet.has(seen, url)) return false;
+      MutableHashSet.add(seen, url);
+
+      return true;
+    }),
+  );
 }
 
-function advisorySummary(advisory: PackageAdvisory): AdvisorySummary {
-  if (advisory.detailsStatus !== 'available') return advisory;
-  const { id, url, detailsStatus, summary, severity } = advisory;
+const advisorySummary = Match.type<PackageAdvisory>().pipe(
+  Match.when({ detailsStatus: 'available' }, ({ id, url, detailsStatus, summary, severity }) => ({
+    id,
+    url,
+    detailsStatus,
+    summary,
+    severity,
+  })),
+  Match.orElse((advisory) => advisory),
+);
 
-  return { id, url, detailsStatus, summary, severity };
-}
+const summarizeGroups = (groups: readonly AdvisoryGroup[]): AdvisorySummaryGroup[] =>
+  Array.map(groups, ({ ids, aliases, from, to }) => ({
+    ids,
+    aliases,
+    from: Array.map(from, advisorySummary),
+    to: Array.map(to, advisorySummary),
+  }));
 
 /** One evidence-field payload: a comparison member value, or the advisory summary derived from it. */
 type EvidenceComparisonValue = PackageComparison[keyof PackageComparison] | AdvisoryComparisonEvidence;
 
 function advisoryEvidence(comparison: PackageComparison): AdvisoryComparisonEvidence {
-  const summarizeGroups = (groups: readonly AdvisoryGroup[]) =>
-    groups.map(({ ids, aliases, from, to }) => ({
-      ids,
-      aliases,
-      from: from.map(advisorySummary),
-      to: to.map(advisorySummary),
-    }));
-
   const { status, coverage, reasons, fromOnly, both, toOnly, uncertain } = comparison.advisories;
 
   return {
@@ -191,51 +225,63 @@ function structuredCandidates(input: BriefingInput): BriefingEvidenceCandidate[]
   return [...compatibilityCandidates(input, versions), ...measurementCandidates(input, versions)];
 }
 
-function addGap(gaps: string[], value: string): void {
+const addGap = (gaps: string[], value: string): void => {
   const bounded = boundedGap(value);
 
-  if (bounded !== '' && !gaps.includes(bounded)) gaps.push(bounded);
-}
+  // The maintainer-candidate callback shares this owned array; dedupe must follow bounding.
+  if (!String.isEmpty(bounded) && !Array.contains(gaps, bounded)) gaps.push(bounded);
+};
 
-function versionGaps(gaps: string[], side: 'from' | 'to', input: BriefingInput): void {
+const availableGaps = Iterable.empty<string>();
+
+const missingReleaseBodyGaps = Iterable.of('release notes: no matched release body or pinned changelog was collected');
+
+const unavailableStatus = Match.type<string>().pipe(
+  Match.when('available', () => availableGaps),
+  Match.orElse((status) => Iterable.of(status)),
+);
+
+const missingReleaseBody = Match.type<BriefingInput['releaseNotes']>().pipe(
+  Match.when({ releases: Array.isReadonlyArrayEmpty, changelog: Predicate.isNull }, () => missingReleaseBodyGaps),
+  Match.orElse(() => availableGaps),
+);
+
+function versionGaps(side: 'from' | 'to', input: BriefingInput): Iterable<string> {
   const version = input[side];
 
-  if (version.vulnerabilities.status !== 'available') {
-    addGap(gaps, `${side} advisory coverage is ${version.vulnerabilities.status}`);
-  }
-
-  for (const reason of version.tarball.reasons) addGap(gaps, `${side} tarball: ${reason}`);
-
-  if (version.tarball.status !== 'available') addGap(gaps, `${side} tarball coverage is ${version.tarball.status}`);
-
-  if (version.bundleSize.status !== 'available')
-    addGap(gaps, `${side} bundle measurement is ${version.bundleSize.status}`);
+  return Iterable.flatten([
+    Iterable.map(
+      unavailableStatus(version.vulnerabilities.status),
+      (status) => `${side} advisory coverage is ${status}`,
+    ),
+    Iterable.map(version.tarball.reasons, (reason) => `${side} tarball: ${reason}`),
+    Iterable.map(unavailableStatus(version.tarball.status), (status) => `${side} tarball coverage is ${status}`),
+    Iterable.map(unavailableStatus(version.bundleSize.status), (status) => `${side} bundle measurement is ${status}`),
+  ]);
 }
 
 function baseGaps(input: BriefingInput): string[] {
-  const gaps: string[] = [];
+  const sizeReasons = Iterable.flatten([
+    input.comparison.sizes.unpacked.reasons,
+    input.comparison.sizes.bundle.minified.reasons,
+    input.comparison.sizes.bundle.gzip.reasons,
+  ]);
 
-  for (const reason of input.releaseNotes.reasons) addGap(gaps, `release notes: ${reason}`);
+  const reasons = Iterable.flatten([
+    Iterable.map(input.releaseNotes.reasons, (reason) => `release notes: ${reason}`),
+    Iterable.map(unavailableStatus(input.releaseNotes.status), (status) => `release notes coverage is ${status}`),
+    missingReleaseBody(input.releaseNotes),
+    versionGaps('from', input),
+    versionGaps('to', input),
+    Iterable.map(input.comparison.advisories.reasons, (reason) => `advisories: ${reason}`),
+    Iterable.map(sizeReasons, (reason) => `sizes: ${reason}`),
+  ]);
 
-  if (input.releaseNotes.status !== 'available') addGap(gaps, `release notes coverage is ${input.releaseNotes.status}`);
+  return Iterable.reduce(reasons, [], (gaps: string[], reason) => {
+    addGap(gaps, reason);
 
-  if (input.releaseNotes.releases.length === 0 && input.releaseNotes.changelog === null) {
-    addGap(gaps, 'release notes: no matched release body or pinned changelog was collected');
-  }
-
-  versionGaps(gaps, 'from', input);
-  versionGaps(gaps, 'to', input);
-
-  for (const reason of input.comparison.advisories.reasons) addGap(gaps, `advisories: ${reason}`);
-
-  for (const reason of [
-    ...input.comparison.sizes.unpacked.reasons,
-    ...input.comparison.sizes.bundle.minified.reasons,
-    ...input.comparison.sizes.bundle.gzip.reasons,
-  ])
-    addGap(gaps, `sizes: ${reason}`);
-
-  return gaps;
+    return gaps;
+  });
 }
 
 export function buildBriefingEvidence(input: BriefingInput): BriefingEvidence {

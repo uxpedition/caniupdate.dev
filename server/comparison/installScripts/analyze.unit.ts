@@ -1,12 +1,12 @@
 import { createHash } from 'node:crypto';
 
-import { Effect } from 'effect';
+import { Effect, MutableHashMap } from 'effect';
 import { describe, expect, it } from 'vitest';
 
 import { analyzeInstallScripts } from './analyze';
 
 function inspect(code: Record<string, string>, scripts: Record<string, string> = { postinstall: 'node install.js' }) {
-  const sources = new Map(Object.entries(code));
+  const sources = MutableHashMap.fromIterable(Object.entries(code));
 
   const files = [...sources].map(([path, body]) => ({
     path,
@@ -19,6 +19,26 @@ function inspect(code: Record<string, string>, scripts: Record<string, string> =
 }
 
 describe('package-local install analysis', () => {
+  it('does not claim complete coverage for unsupported newline-separated shell commands', () => {
+    const result = inspect(
+      { 'first.js': 'const marker = 1;', 'second.js': 'fetch("https://example.com");' },
+      { postinstall: 'node first.js\nnode second.js' },
+    );
+
+    expect(result.analysis.status).toBe('partial');
+    expect(result.files).toEqual([]);
+  });
+
+  it('keeps a line break inside a quoted argument literal', () => {
+    const result = inspect(
+      { 'install.js': 'fetch("https://example.com");' },
+      { postinstall: 'npm run "first\nsecond"', 'first\nsecond': 'node install.js' },
+    );
+
+    expect(result.analysis.status).toBe('available');
+    expect(result.analysis.findings).toEqual([expect.objectContaining({ kind: 'network', path: 'install.js' })]);
+  });
+
   it('does not classify inherited property names as built-in operations', () => {
     const result = inspect({ 'install.js': 'const fs = require("node:fs"); fs.toString(); fs.constructor();' });
     expect(result.analysis.findings).toEqual([]);
@@ -297,7 +317,7 @@ describe('package-local install analysis', () => {
           { path: 'linked', type: 'symlink', size: 0, sha256: null, linkTarget: '../dependency' },
           { path: 'linked/helper.js', type: 'file', size: 0, sha256: 'b'.repeat(64) },
         ],
-        new Map([
+        MutableHashMap.fromIterable([
           ['install.js', source],
           ['linked/helper.js', 'fetch("https://example.com/dependency");'],
         ]),

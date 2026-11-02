@@ -1,4 +1,19 @@
-import { Cause, Data, Duration, Effect, Option, Predicate, Result, Schema } from 'effect';
+import {
+  Array,
+  Cause,
+  Data,
+  Duration,
+  Effect,
+  flow,
+  Match,
+  Number as Num,
+  Option,
+  pipe,
+  Predicate,
+  Result,
+  Schema,
+  String,
+} from 'effect';
 import {
   FetchHttpClient,
   Headers,
@@ -21,6 +36,9 @@ const MAX_RELEASE_PAGES = 10;
 const REQUEST_TIMEOUT = Duration.seconds(5);
 
 const MAX_BODY_BYTES = 1_048_576;
+
+// Final decodes reset UTF-8 state; one native decoder consumes every binary SDK response.
+const textDecoder = new TextDecoder();
 
 export type GithubRepository = {
   readonly owner: string;
@@ -75,18 +93,28 @@ const GithubResponseDecodeError = Data.TaggedError('GithubResponseDecodeError')<
 }>;
 
 // The text-to-JSON step is the only Encoding transformation in these codecs; domain field failures are Composite.
-const mapGithubDecodeError = (
-  error: Schema.SchemaError,
-): InstanceType<typeof GithubResponseDecodeError> | Schema.SchemaError =>
-  Predicate.isTagged(error.issue, 'Encoding') ? new GithubResponseDecodeError({ cause: error }) : error;
+const mapGithubDecodeError = Match.type<Schema.SchemaError>().pipe(
+  Match.when(
+    (error) => Predicate.isTagged(error.issue, 'Encoding'),
+    (error) => new GithubResponseDecodeError({ cause: error }),
+  ),
+  Match.orElse((error) => error),
+);
+
+const isDotSegment = Predicate.or(
+  (segment: string) => segment === '.',
+  (segment: string) => segment === '..',
+);
+
+const encodeDots = String.replaceAll('.', '%2E');
 
 const encodePathSegment = (segment: string): string => {
   const encoded = encodeURIComponent(segment);
 
-  return segment === '.' || segment === '..' ? encoded.replaceAll('.', '%2E') : encoded;
+  return isDotSegment(segment) ? encodeDots(encoded) : encoded;
 };
 
-const encodePath = (path: string): string => path.split('/').map(encodePathSegment).join('/');
+const encodePath = flow(String.split('/'), Array.map(encodePathSegment), Array.join('/'));
 
 const repositoryPath = (repository: GithubRepository): string =>
   `/repos/${encodePathSegment(repository.owner)}/${encodePathSegment(repository.repo)}`;
@@ -106,7 +134,9 @@ const githubRequest = (url: string, accept: string, token?: string): HttpClientR
     },
   });
 
-  return token === undefined || token.length === 0 ? request : HttpClientRequest.bearerToken(request, token);
+  return Predicate.isUndefined(token) || String.isEmpty(token)
+    ? request
+    : HttpClientRequest.bearerToken(request, token);
 };
 
 const executeGithubRequest = (
@@ -119,23 +149,29 @@ const executeGithubRequest = (
     return yield* noRedirectClient.pipe(HttpClient.filterStatusOk).execute(request);
   }).pipe(Effect.provideService(FetchHttpClient.RequestInit, { redirect: 'manual' }));
 
-const hasNextPage = (response: HttpClientResponse.HttpClientResponse): boolean => {
-  const link = Option.getOrUndefined(Headers.get(response.headers, 'link'));
+const hasNextRelation = Schema.is(
+  Schema.String.check(Schema.isPattern(/;\s*rel\s*=\s*(?:"next"|'next'|next)(?:\s*;|\s*$)/i)),
+);
 
-  if (link === undefined) return false;
+const hasNextLink = Option.map((link: string) => Array.some(String.split(link, ','), hasNextRelation));
 
-  return link.split(',').some((part) => /;\s*rel\s*=\s*(?:"next"|'next'|next)(?:\s*;|\s*$)/i.test(part));
-};
+const noNextLink = Option.getOrElse(() => false);
 
-const contentLength = (response: HttpClientResponse.HttpClientResponse): number | undefined => {
-  const value = Option.getOrUndefined(Headers.get(response.headers, 'content-length'));
+const hasNextPage = (response: HttpClientResponse.HttpClientResponse): boolean =>
+  pipe(Headers.get(response.headers, 'link'), hasNextLink, noNextLink);
 
-  if (value === undefined) return undefined;
+// HTTP numeric conversion accepts empty text and Infinity; only NaN and negative lengths are ignored.
+const parseContentLength = Option.map(Num.Number);
 
-  const parsed = Number(value);
+const nonnegativeContentLength = Option.filter(Num.isGreaterThanOrEqualTo(0));
 
-  return !Number.isNaN(parsed) && parsed >= 0 ? parsed : undefined;
-};
+const contentLength = (response: HttpClientResponse.HttpClientResponse): number | undefined =>
+  pipe(
+    Headers.get(response.headers, 'content-length'),
+    parseContentLength,
+    nonnegativeContentLength,
+    Option.getOrUndefined,
+  );
 
 const readResponseBody = (
   response: HttpClientResponse.HttpClientResponse,
@@ -143,13 +179,13 @@ const readResponseBody = (
   Effect.gen(function* () {
     const declaredLength = contentLength(response);
 
-    if (declaredLength !== undefined && declaredLength > MAX_BODY_BYTES) {
+    if (Predicate.isNotUndefined(declaredLength) && Num.isGreaterThan(declaredLength, MAX_BODY_BYTES)) {
       return yield* Effect.fail(new GithubResponseTooLargeError({ actual: declaredLength, limit: MAX_BODY_BYTES }));
     }
 
     const body = yield* response.arrayBuffer;
 
-    if (body.byteLength > MAX_BODY_BYTES) {
+    if (Num.isGreaterThan(body.byteLength, MAX_BODY_BYTES)) {
       return yield* Effect.fail(new GithubResponseTooLargeError({ actual: body.byteLength, limit: MAX_BODY_BYTES }));
     }
 
@@ -159,7 +195,7 @@ const readResponseBody = (
 const readResponseText = (
   response: HttpClientResponse.HttpClientResponse,
 ): Effect.Effect<string, InstanceType<typeof GithubResponseTooLargeError> | HttpClientError.HttpClientError> =>
-  Effect.map(readResponseBody(response), (body) => new TextDecoder().decode(body));
+  Effect.map(readResponseBody(response), (body) => textDecoder.decode(body));
 
 const fetchReleasePage = (
   client: HttpClient.HttpClient,
@@ -202,7 +238,7 @@ export const listGithubReleases = Effect.fn('Github.listGithubReleases')(functio
     return { releases, complete: true };
   }
 
-  for (let page = 2; page <= MAX_RELEASE_PAGES; page += 1) {
+  for (let page = 2; Num.isLessThanOrEqualTo(page, MAX_RELEASE_PAGES); page = Num.increment(page)) {
     const nextPage = yield* fetchReleasePage(client, repository, page, token).pipe(Effect.result);
 
     if (Result.isFailure(nextPage)) {

@@ -145,6 +145,64 @@ describe('getPackageVulnerabilities', () => {
     });
   });
 
+  it('preserves empty optional details and omits absent fields and withdrawn records', async () => {
+    const { result } = run(
+      {
+        results: [
+          { vulns: [match('empty'), match('absent'), match('withdrawn')], next_page_token: '' },
+          { vulns: [match('mismatch'), match('empty'), match('mismatch')] },
+        ],
+      },
+      {
+        empty: {
+          id: 'empty',
+          modified,
+          published: '',
+          summary: '',
+          aliases: [],
+          severity: [],
+          references: [],
+          affected: [],
+        },
+        absent: { id: 'absent', modified },
+        withdrawn: { id: 'withdrawn', modified, withdrawn: '' },
+        mismatch: { id: 'other', modified, summary: 'Not this advisory' },
+      },
+    );
+
+    const empty = {
+      id: 'empty',
+      modified,
+      url: 'https://osv.dev/vulnerability/empty',
+      detailsStatus: 'available',
+      published: '',
+      summary: '',
+      aliases: [],
+      severity: [],
+      references: [],
+      affected: [],
+    };
+
+    expect(await result).toEqual({
+      from: {
+        status: 'available',
+        count: 2,
+        advisories: [
+          empty,
+          { id: 'absent', modified, url: 'https://osv.dev/vulnerability/absent', detailsStatus: 'available' },
+        ],
+      },
+      to: {
+        status: 'partial',
+        count: 2,
+        advisories: [
+          { id: 'mismatch', url: 'https://osv.dev/vulnerability/mismatch', detailsStatus: 'unavailable' },
+          empty,
+        ],
+      },
+    });
+  });
+
   it('returns zero for empty version results without requesting details', async () => {
     const { calls, result } = run({ results: [{}, { vulns: [] }] });
     expect(await result).toEqual({
