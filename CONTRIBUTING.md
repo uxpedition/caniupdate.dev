@@ -4,7 +4,7 @@ Contributions are welcome. Report bugs and discuss changes through [GitLab issue
 
 ## Getting started
 
-Use Node 26 and [Nub 0.9.7](https://github.com/nubjs/nub/releases/tag/v0.9.7), the project's package manager. The exact versions are pinned in [`.node-version`](.node-version) and [`package.json`](package.json).
+Use Node 26 and [Nub 0.11.1](https://github.com/nubjs/nub/releases/tag/v0.11.1), the project's package manager. The exact versions are pinned in [`.node-version`](.node-version) and [`package.json`](package.json).
 
 Choose where to clone from:
 

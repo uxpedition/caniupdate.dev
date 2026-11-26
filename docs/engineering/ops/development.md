@@ -6,7 +6,7 @@ For remote environments, see [deployment](deployment.md). For verification evide
 
 ## What do I need to contribute?
 
-Use Node 26, pinned in [`.node-version`](../../../.node-version), and [Nub 0.9.7](https://github.com/nubjs/nub/releases/tag/v0.9.7), pinned by the [`packageManager` field](../../../package.json). Run project scripts through Nub.
+Use Node 26, pinned in [`.node-version`](../../../.node-version), and [Nub 0.11.1](https://github.com/nubjs/nub/releases/tag/v0.11.1), pinned by the [`packageManager` field](../../../package.json). Run project scripts through Nub.
 
 ```bash
 nub ci
@@ -211,20 +211,20 @@ Jobs use a pinned Node image, Nub from the `packageManager` pin, and `nub ci`. T
 ### Dependency download cache
 
 The [shared bootstrap](../../../scripts/deploy/ci-bootstrap.yml) sets `npm_config_store_dir` to
-`$CI_PROJECT_DIR/.cache/nub/store`. Nub 0.9.7 uses this supported `storeDir` setting for its
-[content-addressed package store](https://github.com/nubjs/nub/blob/v0.9.7/vendor/aube/crates/aube-store/src/lib.rs).
+`$CI_PROJECT_DIR/.cache/nub/store`. Nub 0.11.1 uses this supported `storeDir` setting for its
+[content-addressed package store](https://github.com/nubjs/nub/blob/v0.11.1/vendor/aube/crates/aube-store/src/lib.rs).
 This is not npm's cache. Nub's separate
-[`NUB_CACHE_DIR` setting](https://github.com/nubjs/nub/blob/v0.9.7/crates/nub-cli/src/pm_engine/mod.rs#L2793-L2816)
+[`NUB_CACHE_DIR` setting](https://github.com/nubjs/nub/blob/v0.11.1/crates/nub-cli/src/pm_engine/mod.rs#L2331)
 controls the package-manager cache, including metadata and materialized package trees, not the downloaded-file store.
 
 GitLab saves only `store/v1/files/` and `store/v1/index/`: downloaded package files and their integrity-keyed indices.
 It does not save `node_modules`, linked or built packages, Nuxt output, browser binaries, runtime state, configuration,
 or credentials. Every job still runs `nub ci`, including lifecycle scripts, patch application, and Nub's normal
 integrity checks. Before installing, bootstrap runs
-[`nub store status`](https://github.com/nubjs/nub/blob/v0.9.7/vendor/aube/docs/cli/store/status.md) to verify every indexed
+[`nub store status`](https://github.com/nubjs/nub/blob/v0.11.1/vendor/aube/docs/cli/store/status.md) to verify every indexed
 file's BLAKE3 hash. If validation fails, bootstrap discards both cached directories and lets `nub ci` download them again.
-This is necessary because Nub 0.9.7's
-[warm index lookup checks one file's metadata](https://github.com/nubjs/nub/blob/v0.9.7/vendor/aube/crates/aube-store/src/index.rs#L150-L188),
+This is necessary because Nub 0.11.1's
+[warm index lookup checks one file's metadata](https://github.com/nubjs/nub/blob/v0.11.1/vendor/aube/crates/aube-store/src/index.rs#L147-L163),
 not every file's contents.
 The cache is optional, not an install artifact; installation failures still fail the job without a retry.
 
@@ -241,7 +241,7 @@ suspect cache. No fallback keys are configured. Keep GitLab's
 `cache:unprotect`, and do not configure `CACHE_FALLBACK_KEY`. Ref isolation keeps maintainer-started MR caches separate
 from `main` even when GitLab assigns both its protected suffix.
 
-Nub 0.9.7 [indices contain absolute store paths](https://github.com/nubjs/nub/blob/v0.9.7/vendor/aube/crates/aube-store/src/index.rs#L8-L20).
+Nub 0.11.1 [indices contain absolute store paths](https://github.com/nubjs/nub/blob/v0.11.1/vendor/aube/crates/aube-store/src/index.rs#L8-L20).
 A cache restored under a different checkout path can miss and download packages again; it is not a portable installed
 dependency tree. Do not rewrite those indices or cache linked packages to
 work around this. Confirm reuse in GitLab job logs and compare cache transfer time with install time before broadening

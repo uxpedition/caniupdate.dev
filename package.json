@@ -84,11 +84,11 @@
   "devEngines": {
     "packageManager": {
       "name": "nub",
-      "version": "^0.9.7",
+      "version": "^0.11.1",
       "onFail": "ignore"
     }
   },
-  "packageManager": "nub@0.9.7",
+  "packageManager": "nub@0.11.1",
   "patchedDependencies": {
     "drizzle-orm@1.0.0-rc.5-ab785fc": "patches/drizzle-orm@1.0.0-rc.5-ab785fc.patch"
   }
