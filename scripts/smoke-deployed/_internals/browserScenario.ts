@@ -52,7 +52,11 @@ export type BrowserOutcome = {
   blockedBriefingPosts: number;
   browserErrors: BrowserDiagnostics;
   failureStage?: string;
+  failureDetail?: { step?: string; operation?: string; timeoutMs?: number };
 };
+
+const atStep = <A>(step: string, effect: Effect.Effect<A, SmokeFailure>): Effect.Effect<A, SmokeFailure> =>
+  effect.pipe(Effect.mapError((failure) => new SmokeFailure(failure.stage, failure.detail, failure.step ?? step)));
 
 const waitForOpaqueSurface = (page: Page, selector: string): Effect.Effect<void, SmokeFailure> =>
   playwrightCall('browser-interaction', () =>
@@ -328,9 +332,9 @@ const verifyBriefingRender = (page: Page, fixtureBullet?: string): Effect.Effect
 
 const compare = (page: Page, config: SmokeConfig): Effect.Effect<void, SmokeFailure> =>
   Effect.gen(function* () {
-    yield* searchPackage(page, config);
-    yield* selectVersion(page, 'From version', '6.0.0');
-    yield* selectVersion(page, 'To version', '7.0.0');
+    yield* atStep('package-search', searchPackage(page, config));
+    yield* atStep('select-from-version', selectVersion(page, 'From version', '6.0.0'));
+    yield* atStep('select-to-version', selectVersion(page, 'To version', '7.0.0'));
 
     const declarations = comparisonResponse(page, config, '').pipe(Effect.flatMap(verifyDeclarations));
     const measurements = comparisonResponse(page, config, '/measurements').pipe(Effect.flatMap(verifyMeasurements));
@@ -390,11 +394,11 @@ const exercisePage = (
       page.setDefaultTimeout(30_000);
     });
 
-    yield* interceptBriefingSubmissions(page, config, outcome);
-    yield* openHomepage(page, config, resolve(output, `${outcome.browser}-homepage.png`));
-    yield* compare(page, config);
-    yield* verifyReload(page);
-    yield* verifyFooter(page, config);
+    yield* atStep('briefing-interception', interceptBriefingSubmissions(page, config, outcome));
+    yield* atStep('homepage', openHomepage(page, config, resolve(output, `${outcome.browser}-homepage.png`)));
+    yield* atStep('comparison', compare(page, config));
+    yield* atStep('reload', verifyReload(page));
+    yield* atStep('footer', verifyFooter(page, config));
     yield* playwrightCall('browser-interaction', () =>
       page.screenshot({ path: resolve(output, `${outcome.browser}-comparison.png`), fullPage: true }),
     );
@@ -453,7 +457,12 @@ export const runBrowser = (
               ? `browser-${name}-interaction`
               : failure.stage;
 
-          return Effect.succeed({ ...outcome, outcome: 'failed' as const, failureStage });
+          return Effect.succeed({
+            ...outcome,
+            outcome: 'failed' as const,
+            failureStage,
+            failureDetail: { step: failure.step, ...failure.detail },
+          });
         },
         onSuccess: () => Effect.succeed({ ...outcome, outcome: 'passed' as const }),
       }),

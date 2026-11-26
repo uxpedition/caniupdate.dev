@@ -1,5 +1,7 @@
+import { Effect } from 'effect';
 import { describe, expect, it } from 'vitest';
 
+import { playwrightCall } from './browserAccess.ts';
 import { recordBrowserError, recordBrowserNetwork, type BrowserDiagnostics } from './browserDiagnostics.ts';
 import type { SmokeConfig } from './config.ts';
 
@@ -174,5 +176,32 @@ describe('browser failure diagnostics', () => {
 
     expect(diagnostics.entries[0]?.message).toContain('[redacted]');
     expect(JSON.stringify(diagnostics)).not.toContain('fixture-ac');
+  });
+
+  it('retains the Playwright operation and timeout without exporting arbitrary error contents', async () => {
+    const failure = await Effect.runPromise(
+      playwrightCall('browser-interaction', () =>
+        Promise.reject(new Error('locator.click: Timeout 30000ms exceeded.\nCall log: fixture-access-secret')),
+      ).pipe(Effect.flip),
+    );
+
+    expect(failure.detail).toEqual({
+      operation: 'locator.click',
+      timeoutMs: 30000,
+    });
+    expect(JSON.stringify(failure)).not.toContain('fixture-access-secret');
+  });
+
+  it('retains response-wait timeouts without storing the call log', async () => {
+    const failure = await Effect.runPromise(
+      playwrightCall('browser-interaction', () =>
+        Promise.reject(
+          new Error('page.waitForResponse: Timeout 30000ms exceeded while waiting for event "response"\nprivate data'),
+        ),
+      ).pipe(Effect.flip),
+    );
+
+    expect(failure.detail).toEqual({ operation: 'page.waitForResponse', timeoutMs: 30000 });
+    expect(JSON.stringify(failure)).not.toContain('private data');
   });
 });
