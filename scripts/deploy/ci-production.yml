@@ -2,7 +2,7 @@ include:
   - local: scripts/deploy/ci-bootstrap.yml
   - local: scripts/deploy/ci-browser-bootstrap.yml
     inputs:
-      image: registry.gitlab.com/uxpedition-oss/caniupdate.dev@sha256:dc3a93e4e44764fb67b7bff97ab075dc387e6b6269e5dba559a7f40a52dca427
+      image: registry.gitlab.com/uxpedition-oss/caniupdate.dev@sha256:8d273b2730416b4dc347119be2c7bfd6686cc7e23e23b1c19d472a7b371ae432
 
 workflow:
   rules:
