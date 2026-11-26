@@ -1,6 +1,25 @@
 import type { Page, Request } from 'playwright';
 
 import type { SmokeConfig } from './config.ts';
+import type { PlaywrightFailureDetail } from './errors.ts';
+
+export function describePlaywrightFailure(cause: unknown): PlaywrightFailureDetail {
+  if (!(cause instanceof Error)) return {};
+
+  const match =
+    /^(locator\.(?:click|fill|waitFor|getAttribute)|page\.(?:goto|reload|screenshot|waitForFunction|waitForResponse|waitForURL|waitForLoadState)): /.exec(
+      cause.message,
+    );
+
+  if (!match) return {};
+
+  const timeout = /^Timeout (\d{1,6})ms exceeded\b/.exec(cause.message.slice(match[0].length));
+  const detail: PlaywrightFailureDetail = { operation: match[1] };
+
+  if (timeout) detail.timeoutMs = Number(timeout[1]);
+
+  return detail;
+}
 
 export type BrowserDiagnostic = {
   kind: 'console-error' | 'page-error';

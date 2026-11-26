@@ -1,13 +1,14 @@
 import { Effect } from 'effect';
 import type { BrowserContext, Route } from 'playwright';
 
+import { describePlaywrightFailure } from './browserDiagnostics.ts';
 import { ACCESS_HEADER_NAMES, type SmokeConfig } from './config.ts';
 import { SmokeFailure } from './errors.ts';
 
 export const playwrightCall = <A>(stage: string, call: () => PromiseLike<A>): Effect.Effect<A, SmokeFailure> =>
   Effect.tryPromise({
     try: call,
-    catch: () => new SmokeFailure(stage),
+    catch: (error) => new SmokeFailure(stage, describePlaywrightFailure(error)),
   });
 
 // Keep valid subscriptions native: a routing proxy can change the handshake/frame events being verified.

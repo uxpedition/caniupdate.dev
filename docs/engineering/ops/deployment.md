@@ -347,7 +347,9 @@ and the staging commit link. One report and artifact archive contain both browse
 
 The submission POST is intercepted before it reaches the server, so these checks never trigger paid generation.
 A browser failure stops the smoke process and fails both child and parent pipelines. The report retains completed
-browser results and the failure stage. Retrying verification does not redeploy.
+browser results, the failure stage and the scenario step. For recognized Playwright errors it also records the
+operation and, when available, the timeout. It does not retain raw error messages or call logs, which can contain
+credentials or page data. Retrying verification does not redeploy.
 
 Stage smoke also checks unauthorized frontend/socket rejection, authenticated health, artifact SHA, and socket-host admission. It uses an unassigned sentinel job and expects application 404; this is not a subscription.
 
