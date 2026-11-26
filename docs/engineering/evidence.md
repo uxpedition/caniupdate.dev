@@ -378,6 +378,10 @@ reference identity before removing an entry, so older work cannot remove a later
 The [collection lifecycle](../../workers/evidence/_internals/collectionLifecycle.ts) links each requesting
 operation to the shared collection's independent trace root, including failed collections.
 
+Optional SSR reads use fresh, committed SQLite records only. They do not join an in-flight load, refresh an expired
+entry, or take a response-collection permit. Missing or expired inputs return no payload; corrupt data remains a
+storage failure. The browser can make the normal collection request after hydration.
+
 The SQLite lookup uses Effect to select an existing pending load before running cleanup or reading rows.
 Each caller joining that load checks the shared value with its own schema before reporting `coalesced`.
 Hits also validate before reporting `hit`. A false predicate is corruption; a thrown predicate keeps its

@@ -13,6 +13,10 @@ import {
 import type { ComparisonEvidenceServices } from '../../server/comparison/evidence/services';
 import type { BriefingEvidence } from '../../shared/comparison/briefing/briefing.defs';
 import type { PackageMeasurementsResponse } from '../../shared/comparison/comparison.defs';
+import {
+  EVIDENCE_CACHE_ONLY_HEADER,
+  EVIDENCE_CACHE_ONLY_VALUE,
+} from '../../shared/comparison/evidence/packageEvidence.defs';
 import { PackageMetadataRequestSchema, PackageNameSchema } from '../../shared/comparison/package/package.defs';
 import { PackagePublicationTimesRequestSchema } from '../../shared/comparison/package/publicationTimes.defs';
 import { runWithTelemetry } from '../../shared/telemetry/telemetry';
@@ -20,6 +24,7 @@ import { comparisonTelemetryAttributes } from '../../shared/telemetry/telemetryC
 import { decodeTelemetryHeaders } from '../../shared/telemetry/telemetryConfig.defs';
 import { telemetryDecimal } from '../../shared/telemetry/telemetryFields';
 import { parseTraceparent } from '../../shared/telemetry/traceContext.defs';
+import { cacheOnlyResponse } from './_internals/cacheOnly';
 import {
   awaitCollectionPromise,
   bestEffort,
@@ -30,11 +35,11 @@ import {
   startSharedCollection,
 } from './_internals/collectionLifecycle';
 import {
-  declaredLengthResponse,
   invalidEvidenceResponse,
   invalidMetadataResponse,
   jsonError,
   MAX_REQUEST_BYTES,
+  validateEvidenceHeaders,
 } from './_internals/requestErrors';
 import {
   ArchiveCapacityError,
@@ -76,15 +81,11 @@ const decodePublicationRequest = Schema.decodeUnknownEffect(
   },
 );
 
-const startsWithJsonContentType = String.startsWith('application/json');
-
 const isEvidencePath = Schema.is(
   Schema.Literals(['/measurements', '/briefing-evidence', '/metadata', '/publication-times']),
 );
 
 const isBelowServerError = (status: number) => !Number.Number.isNaN(status) && Number.isLessThan(status, 500);
-
-const rejectsContentType = (value: string) => !startsWithJsonContentType(String.toLowerCase(value));
 
 const hasTelemetryEndpoint = (
   env: EvidenceEnv,
@@ -268,9 +269,15 @@ export class PackageEvidence extends DurableObject<EvidenceEnv> {
 
       const input = yield* Effect.tryPromise(() => readEvidenceInput(request));
 
-      return yield* Effect.try(() =>
-        input instanceof Response ? Effect.succeed(input) : this.#collectResponse(path, input, ctx, identity),
-      ).pipe(Effect.flatten);
+      if (input instanceof Response) return input;
+
+      const cacheOnly = yield* Effect.try(
+        () => request.headers.get(EVIDENCE_CACHE_ONLY_HEADER) === EVIDENCE_CACHE_ONLY_VALUE,
+      );
+
+      return cacheOnly
+        ? yield* cacheOnlyResponse(path, input, identity, this.#cache)
+        : yield* this.#collectResponse(path, input, ctx, identity);
     });
   }
 
@@ -407,17 +414,6 @@ export class PackageEvidence extends DurableObject<EvidenceEnv> {
       }),
     );
   }
-}
-
-function validateEvidenceHeaders(request: Request): Response | null {
-  const contentType = Option.fromNullishOr(request.headers.get('content-type'));
-
-  if (Option.exists(contentType, rejectsContentType)) {
-    return jsonError('Expected JSON request', 415);
-  }
-
-  // Effect's Number constructor is globalThis.Number, retaining missing and nondecimal header coercion.
-  return declaredLengthResponse(Option.some(Number.Number(request.headers.get('content-length'))));
 }
 
 async function readEvidenceInput(request: Request): Promise<EvidenceRequest | Response> {

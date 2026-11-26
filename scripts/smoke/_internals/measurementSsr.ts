@@ -7,6 +7,10 @@ import { Schema } from 'effect';
 import type { Miniflare, Response } from 'miniflare';
 import type { BrowserType, Page } from 'playwright';
 
+import {
+  EVIDENCE_CACHE_ONLY_HEADER,
+  EVIDENCE_CACHE_ONLY_VALUE,
+} from '../../../shared/comparison/evidence/packageEvidence.defs.ts';
 import { comparisonStatusRuntime } from './comparisonStatus.ts';
 
 const measurementSsrPath = '/typescript/6.0.3...7.0.2';
@@ -112,6 +116,68 @@ const verifySlowOptionalEvidence = async () => {
   }
 };
 
+const assertColdSsrCounts = (counts: SsrCounts, path: string) => {
+  assert.equal(counts.evidence, 1, 'cold SSR checks the evidence cache');
+  assert.equal(counts.measurements, path === measurementSsrPath ? 1 : 0, 'only reviewed SSR checks measurements');
+  assert.equal(counts.reads, 0, 'cold evidence inputs never trigger a D1 read');
+  assert.equal(counts.submissions, 0, 'cold SSR never starts generation');
+  assert.equal(counts.publicationTimes, 0, 'publication dates remain client-only');
+};
+
+const verifyColdPublicRequests = async (runtime: Miniflare, origin: string) => {
+  const fixture = await runtime.getWorker('measurement-ssr-fixture');
+  const base = `${origin}/api/package/typescript/compare`;
+  const query = '?from=6.0.3&to=7.0.2';
+
+  for (const endpoint of ['measurements', 'briefing']) {
+    const response = await runtime.dispatchFetch(`${base}/${endpoint}${query}`, {
+      headers: { [EVIDENCE_CACHE_ONLY_HEADER]: EVIDENCE_CACHE_ONLY_VALUE },
+    });
+
+    assert.equal(response.status, 204, `${endpoint}: cold cache-only GET`);
+    assert.equal(await response.text(), '', `${endpoint}: cache miss has no payload`);
+  }
+
+  const afterMiss = decodeCounts(await (await fixture.fetch('https://fixture/counts')).json());
+
+  assert.equal(afterMiss.reads, 0, 'cache-only briefing miss does not query D1');
+  assert.equal(afterMiss.submissions, 0, 'cache-only requests do not generate');
+
+  await verifyOrdinaryPublicRequests(runtime, base, query);
+};
+
+const verifyOrdinaryPublicRequests = async (runtime: Miniflare, base: string, query: string) => {
+  const fixture = await runtime.getWorker('measurement-ssr-fixture');
+
+  const ordinaryMeasurement = await runtime.dispatchFetch(`${base}/measurements${query}`);
+
+  assert.equal(ordinaryMeasurement.status, 200, 'ordinary measurement request can collect');
+  const ordinaryBriefing = await runtime.dispatchFetch(`${base}/briefing${query}`);
+
+  assert.equal(ordinaryBriefing.status, 200, 'ordinary briefing lookup can read stored results');
+  assert.equal(decodeCounts(await (await fixture.fetch('https://fixture/counts')).json()).reads, 1);
+};
+
+const verifyColdOptionalEvidence = async () => {
+  for (const path of [measurementSsrPath, '/measurement-fixture/1.0.0...2.0.0']) {
+    const runtime = await comparisonStatusRuntime(0, { measurements: 'cold' });
+
+    try {
+      const origin = (await runtime.ready).origin;
+
+      await assertPendingOptionalHtml(await runtime.dispatchFetch(`${origin}${path}`));
+
+      const fixture = await runtime.getWorker('measurement-ssr-fixture');
+      const counts = decodeCounts(await (await fixture.fetch('https://fixture/counts')).json());
+
+      assertColdSsrCounts(counts, path);
+      await verifyColdPublicRequests(runtime, origin);
+    } finally {
+      await runtime.dispose();
+    }
+  }
+};
+
 const verifyAvailableMeasurementSsr = async () => {
   for (const measurements of ['missing', 'stored', 'partial', 'unavailable', 'read-error'] as const) {
     const runtime = await comparisonStatusRuntime(0, { measurements });
@@ -145,15 +211,33 @@ const verifyAvailableMeasurementSsr = async () => {
 /** Real built frontend and private bindings; the fixture has no queue or job namespace to mutate. */
 export const verifyMeasurementSsr = async () => {
   await verifySlowOptionalEvidence();
+  await verifyColdOptionalEvidence();
   await verifyAvailableMeasurementSsr();
 };
 
-const exerciseMeasurementNavigation = async (page: Page, origin: string, name: string) => {
+const openMeasurementPage = async (page: Page, origin: string, cold: boolean) => {
+  const recovered = cold
+    ? page.waitForResponse((response) => response.url().includes('/compare/measurements'))
+    : undefined;
+
   assert.equal((await page.goto(`${origin}${measurementSsrPath}`))?.status(), 200);
-  const overview = page.locator('section[aria-labelledby="overview-heading"]');
+
+  if (recovered !== undefined)
+    assert.equal((await recovered).status(), 200, 'browser collects after the SSR cache miss');
+
   const factSources = page.locator('#comparison-fact-sources');
 
   await factSources.getByRole('button').click();
+
+  if (cold) await factSources.locator('time[datetime^="2026-10-18"]').first().waitFor();
+};
+
+const exerciseMeasurementNavigation = async (page: Page, origin: string, name: string, cold: boolean) => {
+  await openMeasurementPage(page, origin, cold);
+
+  const overview = page.locator('section[aria-labelledby="overview-heading"]');
+  const factSources = page.locator('#comparison-fact-sources');
+
   await factSources.locator('time').first().waitFor();
   const initial = [await overview.innerText(), await factSources.innerText()];
   const evidenceDirectory = await mkdtemp(join(tmpdir(), 'issue-12-browser-'));
@@ -174,7 +258,7 @@ const exerciseMeasurementNavigation = async (page: Page, origin: string, name: s
 
 export const verifyMeasurementHydration = async (
   engine: BrowserType,
-  measurements: 'stored' | 'missing' = 'stored',
+  measurements: 'stored' | 'missing' | 'cold' = 'stored',
 ) => {
   const runtime = await comparisonStatusRuntime(0, { measurements });
   const browser = await engine.launch({ headless: true });
@@ -184,7 +268,12 @@ export const verifyMeasurementHydration = async (
     const errors: string[] = [];
 
     page.on('pageerror', (error) => errors.push(error.message));
-    await exerciseMeasurementNavigation(page, (await runtime.ready).origin, `${engine.name()}-${measurements}`);
+    await exerciseMeasurementNavigation(
+      page,
+      (await runtime.ready).origin,
+      `${engine.name()}-${measurements}`,
+      measurements === 'cold',
+    );
     assert.deepEqual(errors, [], `${engine.name()}: hydration and navigation errors`);
   } finally {
     await browser.close();

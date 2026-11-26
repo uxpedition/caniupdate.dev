@@ -6,7 +6,7 @@ import type { RegistryVersionManifest } from '../../../shared/comparison/package
 import { getPackageTarball } from '../../httpDependencies/npm/tarball';
 import { analyzeInstallScripts } from '../installScripts/analyze';
 import { cacheKey, runCached } from './cacheLookup';
-import { toPackageEvidenceFailure, type PackageEvidenceFailure } from './errors';
+import { EvidenceCacheMiss, toPackageEvidenceFailure, type PackageEvidenceFailure } from './errors';
 import type { ComparisonEvidenceCacheOptions, ComparisonEvidenceServices } from './services';
 
 const ARCHIVE_INSPECTOR_REVISION = 'archive-inspector-v4-install-analysis-v5';
@@ -51,6 +51,8 @@ export const cachedTarball = Effect.fnUntraced(function* (
   services?: ComparisonEvidenceServices,
 ): Effect.fn.Return<PackageTarball, PackageEvidenceFailure, HttpClient.HttpClient> {
   const validUrl = yield* safeTarballUrl(manifest.dist.tarball);
+
+  if (!validUrl && services?.cacheOnly === true) return yield* Effect.fail(new EvidenceCacheMiss());
 
   const inspect = (
     validUrl

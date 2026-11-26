@@ -2,6 +2,10 @@ import { mockEvent } from 'h3';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { MeasuredPackageVersion, PackageMeasurementsResponse } from '#shared/comparison/comparison.defs';
+import {
+  EVIDENCE_CACHE_ONLY_HEADER,
+  EVIDENCE_CACHE_ONLY_VALUE,
+} from '#shared/comparison/evidence/packageEvidence.defs';
 import type {
   PackageEvidenceNamespace,
   PackageEvidenceObject,
@@ -137,6 +141,18 @@ describe('measurement evidence boundary', () => {
     expect(request.method).toBe('POST');
     expect(request.headers.get('content-type')).toBe('application/json');
     await expect(request.json()).resolves.toEqual({ packageName: 'minimist', from: '1.0.0', to: '2.0.0' });
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('returns no measurement payload when an SSR lookup misses the evidence cache', async () => {
+    objectFetch.mockResolvedValue(new Response(null, { status: 204 }));
+    const event = eventFor();
+    event.req.headers.set(EVIDENCE_CACHE_ONLY_HEADER, EVIDENCE_CACHE_ONLY_VALUE);
+
+    const response = await handler(event);
+
+    expect(response).toBeInstanceOf(Response);
+    expect(response).toMatchObject({ status: 204, body: null });
     expect(fetchMock).not.toHaveBeenCalled();
   });
 

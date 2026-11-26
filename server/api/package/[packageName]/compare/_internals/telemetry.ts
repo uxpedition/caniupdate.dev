@@ -11,7 +11,7 @@ import type { TraceContext } from '#shared/telemetry/traceContext.defs';
 
 import { readServerTelemetryConfig } from '../../../../../telemetry/runtimeConfig';
 import type { ServerTelemetryConfig } from '../../../../../telemetry/runtimeConfig';
-import { PackageEvidenceClientError } from './evidenceClient';
+import { PackageEvidenceCacheMiss, PackageEvidenceClientError } from './evidenceClient';
 import type { PackageEvidenceRequest } from './evidenceClient';
 import { readComparisonRequest } from './request';
 
@@ -54,18 +54,25 @@ export const tracedEvidenceRequest = <A>(
     const context = { traceId: span.traceId, spanId: span.spanId };
 
     const result = yield* Effect.tryPromise({ try: () => load(context), catch: (cause) => cause }).pipe(
-      Effect.tapError((cause) =>
-        Effect.logWarning('evidence.request.completed').pipe(
+      Effect.tapError((cause) => {
+        const missed = cause instanceof PackageEvidenceCacheMiss;
+        const log = missed ? Effect.logInfo : Effect.logWarning;
+
+        return log('evidence.request.completed').pipe(
           Effect.annotateLogs({
             ...context,
             operation,
-            outcome: 'failure',
-            reason: evidenceFailureReason(cause),
-            statusClass: evidenceFailureStatus(cause),
+            ...(missed
+              ? { outcome: 'miss', statusClass: '2xx' }
+              : {
+                  outcome: 'failure',
+                  reason: evidenceFailureReason(cause),
+                  statusClass: evidenceFailureStatus(cause),
+                }),
             durationMs: telemetryDecimal(EffectNumber.subtract(Date.now(), started)),
           }),
-        ),
-      ),
+        );
+      }),
     );
 
     yield* Effect.logInfo('evidence.request.completed').pipe(
@@ -83,7 +90,7 @@ export const tracedEvidenceRequest = <A>(
 
 type ComparisonOperation = 'declarations' | 'measurements';
 
-type ComparisonRequestLoad<A extends ResolvedComparison, E> = (
+type ComparisonRequestLoad<A extends ResolvedComparison | Response, E> = (
   request: PackageEvidenceRequest,
   context: TraceContext,
 ) => Effect.Effect<A, E>;
@@ -122,7 +129,7 @@ const logComparisonRequestFailure = Effect.fnUntraced(function* (
   );
 });
 
-const comparisonRequestProgram = <A extends ResolvedComparison, E>(
+const comparisonRequestProgram = <A extends ResolvedComparison | Response, E>(
   event: H3Event,
   operation: ComparisonOperation,
   load: ComparisonRequestLoad<A, E>,
@@ -141,14 +148,16 @@ const comparisonRequestProgram = <A extends ResolvedComparison, E>(
 
     validated = true;
     const result = yield* load(request, context);
-    const identity = comparisonTelemetryAttributes(result);
-    yield* Effect.annotateCurrentSpan(identity);
+    const missed = result instanceof Response;
+    const identity = missed ? {} : comparisonTelemetryAttributes(result);
+
+    if (!missed) yield* Effect.annotateCurrentSpan(identity);
     yield* Effect.logInfo('comparison.request.completed').pipe(
       Effect.annotateLogs({
         ...context,
         ...identity,
         operation,
-        outcome: 'success',
+        outcome: missed ? 'miss' : 'success',
         statusClass: '2xx',
         durationMs: telemetryDecimal(EffectNumber.subtract(Date.now(), started)),
       }),
@@ -178,7 +187,7 @@ const requestTelemetryOptions = Match.type<ServerTelemetryConfig>().pipe(
 );
 
 /** One public operation owns rejection/completion; input identity is attached only after registry resolution. */
-export const runComparisonRequest = <A extends ResolvedComparison, E>(
+export const runComparisonRequest = <A extends ResolvedComparison | Response, E>(
   event: H3Event,
   operation: ComparisonOperation,
   load: ComparisonRequestLoad<A, E>,

@@ -5,12 +5,16 @@ import type { $Fetch, H3Event$Fetch } from 'nitropack/types';
 
 import { decodeStoredBriefingResult } from '#shared/comparison/briefing/storedBriefing.defs';
 import type { StoredBriefingResult } from '#shared/comparison/briefing/storedBriefing.defs';
+import {
+  EVIDENCE_CACHE_ONLY_HEADER,
+  EVIDENCE_CACHE_ONLY_VALUE,
+} from '#shared/comparison/evidence/packageEvidence.defs';
 import { packageBriefingQueryKey, type PackageBriefingResponse } from '~/composables/packageBriefingQueryOptions';
 
 type NuxtRequestFetch = H3Event$Fetch | $Fetch;
 
 type StoredComparisonPrefetch = {
-  readonly readStoredBriefing: (signal: AbortSignal, deadlineAt: number) => Promise<StoredBriefingResult>;
+  readonly readStoredBriefing: (signal: AbortSignal, deadlineAt: number) => Promise<StoredBriefingResult | undefined>;
   readonly prefetchMeasurements: () => Promise<boolean>;
   readonly hydrateMeasurements?: () => void;
   readonly queryClient: QueryClient;
@@ -58,15 +62,19 @@ export const readStoredComparisonBriefing = async (
   to: string,
   signal: AbortSignal,
   deadlineAt: number,
-): Promise<StoredBriefingResult> =>
-  decodeStoredBriefingResult(
-    await requestFetch<unknown>(`/api/package/${encodeURIComponent(packageName)}/compare/briefing`, {
-      query: { from, to },
-      headers: { 'x-comparison-ssr-deadline': `${deadlineAt}` },
-      retry: false,
-      signal,
-    }),
-  );
+): Promise<StoredBriefingResult | undefined> => {
+  const result = await requestFetch<unknown>(`/api/package/${encodeURIComponent(packageName)}/compare/briefing`, {
+    query: { from, to },
+    headers: {
+      'x-comparison-ssr-deadline': `${deadlineAt}`,
+      [EVIDENCE_CACHE_ONLY_HEADER]: EVIDENCE_CACHE_ONLY_VALUE,
+    },
+    retry: false,
+    signal,
+  });
+
+  return result === undefined ? undefined : decodeStoredBriefingResult(result);
+};
 
 const hydrateOptionalComparison = Effect.fnUntraced(function* (
   input: StoredComparisonPrefetch,

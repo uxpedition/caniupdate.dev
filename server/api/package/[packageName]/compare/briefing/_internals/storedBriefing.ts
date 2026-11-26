@@ -6,8 +6,16 @@ import type { BriefingServiceBinding } from '#shared/cloudflare';
 import type { BriefingEvidence } from '#shared/comparison/briefing/briefing.defs';
 import { decodeStoredBriefingResult } from '#shared/comparison/briefing/storedBriefing.defs';
 import type { StoredBriefingResult } from '#shared/comparison/briefing/storedBriefing.defs';
+import {
+  EVIDENCE_CACHE_ONLY_HEADER,
+  EVIDENCE_CACHE_ONLY_VALUE,
+} from '#shared/comparison/evidence/packageEvidence.defs';
 
-import { getBriefingEvidence, PackageEvidenceClientError } from '../../_internals/evidenceClient';
+import {
+  getBriefingEvidence,
+  PackageEvidenceCacheMiss,
+  PackageEvidenceClientError,
+} from '../../_internals/evidenceClient';
 import { receiveServiceRpcResult } from './serviceRpc';
 
 type ComparisonIdentity = { readonly packageName: string; readonly from: string; readonly to: string };
@@ -69,12 +77,25 @@ const readStoredResult = (service: BriefingServiceBinding, evidence: BriefingEvi
   );
 
 /** Rebuild the exact evidence identity and read only its validated D1 success row. */
-export const getStoredBriefing = (event: H3Event, identity: ComparisonIdentity): Promise<StoredBriefingResult> =>
+export const getStoredBriefing = (
+  event: H3Event,
+  identity: ComparisonIdentity,
+): Promise<StoredBriefingResult | Response> =>
   runStoredPromise(
     Effect.gen(function* () {
+      const cacheOnly = getRequestHeader(event, EVIDENCE_CACHE_ONLY_HEADER) === EVIDENCE_CACHE_ONLY_VALUE;
+
       const evidence = yield* awaitStoredPromise(() =>
-        getBriefingEvidence(event.context.cloudflare?.env?.PACKAGE_EVIDENCE, identity),
-      ).pipe(classifyEvidenceFailure);
+        getBriefingEvidence(event.context.cloudflare?.env?.PACKAGE_EVIDENCE, identity, undefined, cacheOnly),
+      ).pipe(
+        Effect.catchIf(
+          (failure) => failure.cause instanceof PackageEvidenceCacheMiss,
+          () => Effect.succeed(null),
+        ),
+        classifyEvidenceFailure,
+      );
+
+      if (evidence === null) return yield* Effect.sync(() => new Response(null, { status: 204 }));
 
       // Nitro's local fetch ignores abort signals; do not start a D1 RPC after the SSR budget.
       const deadline = Number(getRequestHeader(event, 'x-comparison-ssr-deadline'));

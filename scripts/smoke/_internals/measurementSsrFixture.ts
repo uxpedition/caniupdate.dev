@@ -1,3 +1,7 @@
+import {
+  EVIDENCE_CACHE_ONLY_HEADER,
+  EVIDENCE_CACHE_ONLY_VALUE,
+} from '../../../shared/comparison/evidence/packageEvidence.defs.ts';
 import { toPackageVersion } from '../../../shared/comparison/package/package.defs.ts';
 import { reviewManifest } from './comparisonUiFixture.ts';
 
@@ -75,10 +79,12 @@ export class Evidence extends DurableObject {
     }
     if (new URL(request.url).pathname === '/briefing-evidence') {
       counts.evidence++;
+      if (this.env.MODE === 'cold' && request.headers.get(${JSON.stringify(EVIDENCE_CACHE_ONLY_HEADER)}) === ${JSON.stringify(EVIDENCE_CACHE_ONLY_VALUE)}) return new Response(null, { status: 204 });
       if (this.env.MODE === 'slow') await optionalGate.promise;
       return Response.json({ ...identity, sources: [], gaps: [] });
     }
     counts.measurements++;
+    if (this.env.MODE === 'cold' && request.headers.get(${JSON.stringify(EVIDENCE_CACHE_ONLY_HEADER)}) === ${JSON.stringify(EVIDENCE_CACHE_ONLY_VALUE)}) return new Response(null, { status: 204 });
     if (this.env.MODE === 'slow') await optionalGate.promise;
     if (this.env.MODE === 'loading') await delay();
     if (this.env.MODE === 'unavailable') return new Response('private-provider-marker', { status: 503 });

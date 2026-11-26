@@ -24,6 +24,7 @@ export type ArchiveAdmission = {
 
 export type ComparisonEvidenceServices = {
   readonly cache?: ComparisonEvidenceCache;
+  readonly cacheOnly?: true;
   readonly archiveAdmission?: ArchiveAdmission;
   readonly githubToken?: string;
 };

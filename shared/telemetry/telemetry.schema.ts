@@ -163,6 +163,7 @@ export const TelemetryLogMessageSchema = Schema.Literals([
   'evidence.admission.refused',
   'evidence.storage.failed',
   'evidence.collection.completed',
+  'evidence.provider.completed',
   'evidence.cache.decision',
   'briefing.job.settled',
   'briefing.job.recovery',

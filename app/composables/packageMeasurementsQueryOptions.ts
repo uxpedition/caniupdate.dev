@@ -6,6 +6,10 @@ import type { MaybeRefOrGetter } from 'vue';
 
 import { PackageMeasurementsResponseSchema } from '#shared/comparison/comparison.defs';
 import type { PackageMeasurementsResponse } from '#shared/comparison/comparison.defs';
+import {
+  EVIDENCE_CACHE_ONLY_HEADER,
+  EVIDENCE_CACHE_ONLY_VALUE,
+} from '#shared/comparison/evidence/packageEvidence.defs';
 import { formatTraceparent } from '#shared/telemetry/traceContext.defs';
 
 import { runComparisonTier } from './comparisonPageTelemetry';
@@ -53,6 +57,7 @@ const loadMeasurements = (
   { queryKey, signal, client }: PackageMeasurementsQueryContext,
   requestFetch: NuxtRequestFetch,
   diagnostics: ComparisonTierTelemetry | undefined,
+  cacheOnly = false,
 ): Promise<PackageMeasurementsResponse> => {
   const [, , , packageName, from, to] = queryKey;
 
@@ -64,7 +69,15 @@ const loadMeasurements = (
     (context) => {
       const options: NitroFetchOptions<string> = { query: { from, to }, retry: false, signal };
 
-      if (context !== undefined) options.headers = { traceparent: formatTraceparent(context) };
+      if (context !== undefined || cacheOnly) {
+        const headers: Record<string, string> = {};
+
+        if (context !== undefined) headers.traceparent = formatTraceparent(context);
+
+        if (cacheOnly) headers[EVIDENCE_CACHE_ONLY_HEADER] = EVIDENCE_CACHE_ONLY_VALUE;
+
+        options.headers = headers;
+      }
 
       // Vue Query requires a Promise and owns cancellation; keep its exact signal and native fetch failures.
       // Native URI encoding keeps the package in one segment and retains malformed-surrogate URIError.
@@ -125,6 +138,8 @@ export const prefetchPackageMeasurements = async (
   toVersion: string,
 ): Promise<boolean> => {
   const options = packageMeasurementsQueryOptions(requestFetch, packageName, fromVersion, toVersion);
+  options.queryFn = (context: PackageMeasurementsQueryContext) =>
+    loadMeasurements(context, requestFetch, undefined, true);
   // Preserve the native call/catch/await phase: a synchronous query throw is not a removable rejection.
   await queryClient.query(options).catch(() => undefined);
 

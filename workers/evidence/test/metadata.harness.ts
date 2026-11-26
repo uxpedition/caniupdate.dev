@@ -6,7 +6,16 @@ import { promisify } from 'node:util';
 
 import { Log, LogLevel, Miniflare, Response, type V4FetchHandler } from 'miniflare';
 
+import {
+  EVIDENCE_CACHE_ONLY_HEADER,
+  EVIDENCE_CACHE_ONLY_VALUE,
+} from '../../../shared/comparison/evidence/packageEvidence.defs';
 import type { EvidenceRequest } from '../index';
+
+type FixtureRequestHeaders = {
+  'content-type': 'application/json';
+  [EVIDENCE_CACHE_ONLY_HEADER]?: typeof EVIDENCE_CACHE_ONLY_VALUE;
+};
 
 const execFileAsync = promisify(execFile);
 
@@ -93,13 +102,18 @@ export async function openMetadataFixture(provider: V4FetchHandler, packageName 
     },
     async request(
       input: Pick<EvidenceRequest, 'packageName'> | EvidenceRequest = { packageName },
-      path: '/metadata' | '/measurements' | '/publication-times' = '/metadata',
+      path: '/metadata' | '/measurements' | '/briefing-evidence' | '/publication-times' = '/metadata',
+      cacheOnly = false,
     ) {
       const namespace = await runtime.getDurableObjectNamespace('PACKAGE_EVIDENCE', 'metadata-test');
 
+      const headers: FixtureRequestHeaders = { 'content-type': 'application/json' };
+
+      if (cacheOnly) headers[EVIDENCE_CACHE_ONLY_HEADER] = EVIDENCE_CACHE_ONLY_VALUE;
+
       return namespace.get(namespace.idFromName(packageName)).fetch(`https://package-evidence${path}`, {
         method: 'POST',
-        headers: { 'content-type': 'application/json' },
+        headers,
         body: JSON.stringify(input),
       });
     },

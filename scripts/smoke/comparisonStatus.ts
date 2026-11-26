@@ -112,6 +112,7 @@ try {
       await verifyProgressiveHydration(engine);
       await verifyDependencyLinks(engine);
       await verifyMeasurementHydration(engine, 'missing');
+      await verifyMeasurementHydration(engine, 'cold');
       // Fresh fixture failures for each browser; only public registry calls are replaced.
       const recovery = await comparisonStatusRuntime();
       const browser = await engine.launch({ headless: true });

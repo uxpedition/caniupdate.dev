@@ -6,6 +6,9 @@ export const EvidenceCacheError = Data.TaggedError('EvidenceCacheError')<{
   readonly cause: unknown;
 }>;
 
+/** A fresh cache-only lookup found no committed value. */
+export const EvidenceCacheMiss = Data.TaggedError('EvidenceCacheMiss')<{}>;
+
 export const EvidenceCollectionError = Data.TaggedError('EvidenceCollectionError')<{
   readonly cause: unknown;
 }>;
@@ -31,6 +34,7 @@ export const ResponseCapacityError = Data.TaggedError('ResponseCapacityError')<{
 export type PackageEvidenceFailure =
   | InstanceType<typeof RegistryRequestError>
   | InstanceType<typeof EvidenceCacheError>
+  | InstanceType<typeof EvidenceCacheMiss>
   | InstanceType<typeof EvidenceCollectionError>
   | InstanceType<typeof EvidenceStorageError>
   | InstanceType<typeof EvidenceStorageCorruptionError>
@@ -44,6 +48,9 @@ const isRegistryFailure = (cause: unknown): cause is InstanceType<typeof Registr
 
 const isCacheFailure = (cause: unknown): cause is InstanceType<typeof EvidenceCacheError> =>
   cause instanceof EvidenceCacheError;
+
+const isCacheMiss = (cause: unknown): cause is InstanceType<typeof EvidenceCacheMiss> =>
+  cause instanceof EvidenceCacheMiss;
 
 const isCollectionFailure = (cause: unknown): cause is InstanceType<typeof EvidenceCollectionError> =>
   cause instanceof EvidenceCollectionError;
@@ -63,6 +70,7 @@ const isResponseCapacity = (cause: unknown): cause is InstanceType<typeof Respon
 export const isPackageEvidenceFailure: (cause: unknown) => cause is PackageEvidenceFailure = pipe(
   Predicate.or(isRegistryFailure, isCacheFailure),
   Predicate.or(isCollectionFailure),
+  Predicate.or(isCacheMiss),
   Predicate.or(isStorageError),
   Predicate.or(isStorageCorruption),
   Predicate.or(isArchiveCapacity),

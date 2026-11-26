@@ -1,3 +1,8 @@
+/** The optional SSR read may only use committed, fresh evidence. */
+export const EVIDENCE_CACHE_ONLY_HEADER = 'x-comparison-evidence-cache-only';
+
+export const EVIDENCE_CACHE_ONLY_VALUE = '1';
+
 export type PackageEvidenceBodyReadResult = { readonly done: boolean; readonly value?: unknown };
 
 export type PackageEvidenceBodyReader = {

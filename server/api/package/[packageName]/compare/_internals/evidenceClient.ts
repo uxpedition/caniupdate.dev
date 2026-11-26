@@ -9,11 +9,13 @@ import {
   PackageMeasurementsResponseSchema,
   type PackageMeasurementsResponse,
 } from '#shared/comparison/comparison.defs';
-import type {
-  PackageEvidenceBodyReader,
-  PackageEvidenceNamespace,
-  PackageEvidenceResponse,
-  PackageEvidenceResponseBody,
+import {
+  EVIDENCE_CACHE_ONLY_HEADER,
+  EVIDENCE_CACHE_ONLY_VALUE,
+  type PackageEvidenceBodyReader,
+  type PackageEvidenceNamespace,
+  type PackageEvidenceResponse,
+  type PackageEvidenceResponseBody,
 } from '#shared/comparison/evidence/packageEvidence.defs';
 import { isExactSemver } from '#shared/comparison/package/compareSemver';
 import {
@@ -59,6 +61,9 @@ export class PackageEvidenceClientError extends Error {
   }
 }
 
+/** A cache-only lookup could not reconstruct the result. This is not a provider or storage failure. */
+export class PackageEvidenceCacheMiss extends Error {}
+
 const decodeEvidenceRequestValue = Schema.decodeUnknownEffect(EvidenceRequestSchema);
 
 const decodePackageName = Schema.decodeUnknownEffect(PackageNameSchema);
@@ -100,7 +105,11 @@ const mapProtocolFailure = Effect.mapError(() => new PackageEvidenceClientError(
 const classifyComparisonFailure = Effect.catchCause((cause) => {
   const error = Cause.squash(cause);
 
-  return Effect.fail(error instanceof PackageEvidenceClientError ? error : new PackageEvidenceClientError('transport'));
+  return Effect.fail(
+    error instanceof PackageEvidenceClientError || error instanceof PackageEvidenceCacheMiss
+      ? error
+      : new PackageEvidenceClientError('transport'),
+  );
 });
 
 const classifyMetadataFailure = Effect.catchCause((cause) => {
@@ -220,13 +229,29 @@ const readTextEffect = Effect.fnUntraced(function* (response: PackageEvidenceRes
   return new TextDecoder().decode(bytes);
 });
 
-type EvidenceRequestHeaders = { 'content-type': 'application/json'; accept: 'application/json'; traceparent?: string };
+type EvidenceRequestHeaders = {
+  'content-type': 'application/json';
+  accept: 'application/json';
+  traceparent?: string;
+  [EVIDENCE_CACHE_ONLY_HEADER]?: typeof EVIDENCE_CACHE_ONLY_VALUE;
+};
+
+const evidenceRequestHeaders = (traceContext: TraceContext | undefined, cacheOnly: boolean): EvidenceRequestHeaders => {
+  const headers: EvidenceRequestHeaders = { 'content-type': 'application/json', accept: 'application/json' };
+
+  if (traceContext !== undefined) headers.traceparent = formatTraceparent(traceContext);
+
+  if (cacheOnly) headers[EVIDENCE_CACHE_ONLY_HEADER] = EVIDENCE_CACHE_ONLY_VALUE;
+
+  return headers;
+};
 
 const requestEvidence = Effect.fnUntraced(function* (
   namespace: PackageEvidenceNamespace | undefined,
   path: PackageEvidencePath,
   rawRequest: PackageEvidenceRequest,
   traceContext?: TraceContext,
+  cacheOnly?: boolean,
 ) {
   const request =
     path === 'publication-times'
@@ -239,9 +264,7 @@ const requestEvidence = Effect.fnUntraced(function* (
     // Namespace and fetch methods retain their platform receivers.
     const objectId = yield* Effect.sync(() => namespace.idFromName(request.packageName));
     const object = yield* Effect.sync(() => namespace.get(objectId));
-    const headers: EvidenceRequestHeaders = { 'content-type': 'application/json', accept: 'application/json' };
-
-    if (traceContext !== undefined) headers.traceparent = formatTraceparent(traceContext);
+    const headers = evidenceRequestHeaders(traceContext, cacheOnly === true);
 
     const response = yield* Effect.tryPromise({
       try: () =>
@@ -252,6 +275,8 @@ const requestEvidence = Effect.fnUntraced(function* (
         }),
       catch: (error) => error,
     });
+
+    if (cacheOnly && response.status === 204) return yield* Effect.fail(new PackageEvidenceCacheMiss());
 
     if (!response.ok) {
       yield* cancelBody(response);
@@ -276,6 +301,7 @@ export function getPackageMeasurements(
   namespace: PackageEvidenceNamespace | undefined,
   request: PackageEvidenceRequest,
   traceContext?: TraceContext,
+  cacheOnly = false,
 ): Promise<PackageMeasurementsResponse> {
   return Effect.runPromise(
     Effect.gen(function* () {
@@ -284,6 +310,7 @@ export function getPackageMeasurements(
         'measurements',
         request,
         traceContext,
+        cacheOnly,
       );
 
       const measurements = yield* decodeMeasurements(text).pipe(mapProtocolFailure);
@@ -309,10 +336,11 @@ export function getBriefingEvidence(
   namespace: PackageEvidenceNamespace | undefined,
   request: PackageEvidenceRequest,
   traceContext?: TraceContext,
+  cacheOnly = false,
 ): Promise<BriefingEvidence> {
   return Effect.runPromise(
     Effect.gen(function* () {
-      const { text } = yield* requestEvidence(namespace, 'briefing-evidence', request, traceContext);
+      const { text } = yield* requestEvidence(namespace, 'briefing-evidence', request, traceContext, cacheOnly);
 
       const evidence = yield* decodeBriefingEvidence(text).pipe(mapProtocolFailure);
 

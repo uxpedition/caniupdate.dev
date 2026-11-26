@@ -140,8 +140,8 @@ Pages use buffered SSR so title and canonical tags are literal HTML for both bro
 [Nuxt SSR streaming](https://nuxt.com/docs/4.x/guide/going-further/experimental-features#ssrstreaming) while sharing
 edge-cached HTML between user agents. Streaming can deliver page metadata only as JavaScript patches. Nuxt's crawler
 exclusion applies at the origin, not when a crawler receives a browser-warmed cache entry. Buffering waits for the
-declarations prefetch on a cold comparison request. Optional notes and measurements share a further 100 ms budget,
-then continue through independent browser queries. Browser revalidation and edge TTLs remain unchanged.
+declarations prefetch on a cold comparison request. Optional notes and measurements use cached evidence only, within
+a shared 100 ms budget. The browser loads remaining data independently. Browser revalidation and edge TTLs are unchanged.
 
 For a frontend-only missing-route and protection check, run `nub run smoke:routes:built` after building. It loads the deployable frontend bundle in local Miniflare/workerd. It checks unknown-route `404` responses, existing pages and health, invalid comparison input, exhausted-limit `429` responses, and missing-binding `503` responses. Both HTML and JSON request preferences receive Nitro's sanitized JSON errors. This check needs no credentials, backend Workers, migrations, saved state, or provider calls.
 
@@ -154,17 +154,16 @@ that they do not gate useful SSR facts.
 It also checks production sitemap URLs against successful pages, canonical links and indexing headers; nonproduction
 empty sitemaps; robots advertisement; and zero provider requests while rendering sitemap and robots output.
 
-The same command checks eligible reviewed measurement SSR through isolated private binding fixtures: no stored notes,
-stored success, partial or unavailable measurements, and a stored-read failure. It compares ordinary and crawler
-overviews, checks measurement/read call counts and unchanged HTML-cache eligibility, and rejects generation submissions.
-These fixtures have no job namespace, queue, credentials, or external providers. They verify frontend request bounds,
-not provider-cache reuse inside the evidence Worker; the existing evidence tests cover that behavior.
+The same command checks reviewed comparison SSR through isolated private binding fixtures: cold evidence, no stored
+notes, stored success, partial or unavailable measurements, and a stored-read failure. It compares ordinary and crawler
+overviews, checks HTML-cache eligibility, and verifies no stored read on a cold evidence cache and no generation during SSR.
+These fixtures have no queue, credentials, or external providers. Workerd tests exercise the real evidence cache.
 
 For browser recovery, install the pinned Playwright browsers with `nub exec playwright install --with-deps chromium firefox`, then run `nub run smoke:comparison:built --browsers`. Each browser receives an initial `503`, recovers declarations without changing the comparison URL, and reloads successfully with `200`. Missing backend bindings deliberately keep measurements and AI notes unavailable. For manual inspection, `nub run smoke:comparison:built --serve` serves the same fixtures on loopback port `5273`; open `/recovery-fixture/1.0.0...2.0.0` once for the initial failure and client recovery.
 
-The browser option also checks hydrated measurement facts, the homepage entrance, form movement in both
-directions, browser Back/Forward, and reduced motion in Chromium and Firefox. The server check holds optional
-evidence behind a fixture gate to prove declaration HTML arrives before those providers finish.
+The browser option also checks cold-cache measurement hydration, the homepage entrance, form movement in both
+directions, browser Back/Forward, and reduced motion in Chromium and Firefox. A slow-read fixture verifies that the
+optional deadline still lets declaration HTML render before those reads finish.
 It writes screenshots to an operating-system temporary directory and prints their paths.
 
 The comparison smoke also checks dependency resolution with the real frontend and evidence Workers and fixed registry fixtures. It verifies non-cacheable redirects to the lowest matching published releases, shared metadata reuse, no-match responses, and recovery from temporary metadata failures. With `--browsers`, Chromium and Firefox open the changed-dependency popover, check that hovering makes no dependency metadata request, and follow copied links in a new tab and links activated with the keyboard.
@@ -511,6 +510,19 @@ To find a resolved comparison, search `comparison.package.name` with `comparison
 Records contain trace/span IDs and validated public package/version identity. They exclude full URLs, hashes, evidence, prompts, raw provider errors, and credentials. Submission refusals use only a sanitized error name and validated service reason on the console error stream.
 
 For how requests connect to queued generation, see [trace relationships](#further-detail-trace-relationships).
+
+For an unexpected reload in `nub run dev`, turn on **Preserve log** in the browser console before submitting the form.
+`dev.hmr.full-reload` means Vite asked the page to reload. A `file-change` trigger means Vite named a changed file;
+`unknown` means it did not. Compare that timestamp with dependency optimization messages in the dev terminal.
+`dev.hmr.disconnected` marks a lost Vite connection. `dev.navigation.reload` confirms a full document reload,
+not what caused it. These messages stay in the local browser console.
+
+For slow or missing bundle sizes, find `evidence.provider.completed` with `provider=bundle` in the Evidence Worker
+log. Use `traceId` to match it to the collection log. `durationMs` measures one provider lookup, not the whole
+comparison or the time a caller spent waiting on a shared lookup. An unavailable lookup reports `timeout`,
+`transport`, `upstream` (with the HTTP `providerStatus`), `invalid-response` (unreadable data), `protocol`
+(the response describes a different release), or `invalid-input` (the HTTP client could not create the request).
+Cache hits do not call the provider or emit this event.
 
 ### Inspect OTLP logs and traces in Grafana
 

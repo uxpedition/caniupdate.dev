@@ -11,6 +11,10 @@ import type {
 import type { AvailablePackageBriefing, BriefingEvidence } from '#shared/comparison/briefing/briefing.defs';
 import type { BriefingSubmission } from '#shared/comparison/briefing/briefingJob.defs';
 import type { StoredBriefingResult } from '#shared/comparison/briefing/storedBriefing.defs';
+import {
+  EVIDENCE_CACHE_ONLY_HEADER,
+  EVIDENCE_CACHE_ONLY_VALUE,
+} from '#shared/comparison/evidence/packageEvidence.defs';
 import type {
   PackageEvidenceNamespace,
   PackageEvidenceObject,
@@ -272,6 +276,18 @@ describe('briefing submission endpoint', () => {
       expect(read).toHaveBeenCalledWith(evidence());
       expect(submit).not.toHaveBeenCalled();
       expect(fetchMock).not.toHaveBeenCalled();
+    });
+
+    it('does not read or submit a briefing if SSR cannot rebuild the packet from cache', async () => {
+      objectFetch.mockResolvedValue(new Response(null, { status: 204 }));
+
+      const response = await readHandler(
+        eventFor('1.0.0', '2.0.0', 'minimist', undefined, { [EVIDENCE_CACHE_ONLY_HEADER]: EVIDENCE_CACHE_ONLY_VALUE }),
+      );
+
+      expect(response).toMatchObject({ status: 204, body: null });
+      expect(read).not.toHaveBeenCalled();
+      expect(submit).not.toHaveBeenCalled();
     });
 
     it('returns a strictly decoded success and disposes the native RPC result', async () => {

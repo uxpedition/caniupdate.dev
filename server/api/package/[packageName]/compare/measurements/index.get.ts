@@ -1,7 +1,16 @@
 import { Effect, Match } from 'effect';
-import { createError, defineEventHandler } from 'h3';
+import { createError, defineEventHandler, getRequestHeader } from 'h3';
 
-import { getPackageMeasurements, PackageEvidenceClientError } from '../_internals/evidenceClient';
+import {
+  EVIDENCE_CACHE_ONLY_HEADER,
+  EVIDENCE_CACHE_ONLY_VALUE,
+} from '#shared/comparison/evidence/packageEvidence.defs';
+
+import {
+  getPackageMeasurements,
+  PackageEvidenceCacheMiss,
+  PackageEvidenceClientError,
+} from '../_internals/evidenceClient';
 import { runComparisonRequest, tracedEvidenceRequest } from '../_internals/telemetry';
 
 const measurementFailure = Match.type<unknown>().pipe(
@@ -15,10 +24,18 @@ const measurementFailure = Match.type<unknown>().pipe(
 const mapMeasurementFailure = Effect.mapError(measurementFailure);
 
 // Provider/archive work remains owned by the evidence object; diagnostics never add a Nuxt fallback.
-export default defineEventHandler((event) =>
-  runComparisonRequest(event, 'measurements', (request) =>
+export default defineEventHandler((event) => {
+  const cacheOnly = getRequestHeader(event, EVIDENCE_CACHE_ONLY_HEADER) === EVIDENCE_CACHE_ONLY_VALUE;
+
+  return runComparisonRequest(event, 'measurements', (request) =>
     tracedEvidenceRequest('measurements', (context) =>
-      getPackageMeasurements(event.context.cloudflare?.env?.PACKAGE_EVIDENCE, request, context),
-    ).pipe(mapMeasurementFailure),
-  ),
-);
+      getPackageMeasurements(event.context.cloudflare?.env?.PACKAGE_EVIDENCE, request, context, cacheOnly),
+    ).pipe(
+      Effect.catchIf(
+        (cause) => cause instanceof PackageEvidenceCacheMiss,
+        () => Effect.sync(() => new Response(null, { status: 204 })),
+      ),
+      mapMeasurementFailure,
+    ),
+  );
+});

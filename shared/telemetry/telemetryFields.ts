@@ -106,6 +106,7 @@ const validators = {
   attempt: Schema.is(TelemetryDecimalSchema),
   revision: Schema.is(TelemetryDecimalSchema),
   statusClass: Schema.is(Schema.Literals(['2xx', '3xx', '4xx', '5xx'])),
+  providerStatus: Schema.is(Schema.String.check(Schema.isPattern(/^[1-5][0-9]{2}$/))),
   retainedData: Schema.is(Schema.Literals(['true', 'false'])),
   resultCount: Schema.is(TelemetryCountBucketSchema),
 };

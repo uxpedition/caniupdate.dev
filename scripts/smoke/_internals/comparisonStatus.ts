@@ -12,6 +12,7 @@ type RuntimeOptions = {
   indexingEnabled?: boolean;
   reviewedEvidence?: 'available' | 'unavailable' | 'thin';
   measurements?:
+    | 'cold'
     | 'missing'
     | 'stored'
     | 'partial'

@@ -256,6 +256,9 @@ version identity only after successful resolution, without adding retries or fal
 | `GET /api/package/{encodedPackageName}/compare/briefing?from=…&to=…`     | Looks up a stored result using the server-built evidence hash. Returns `missing` or validated `available`. Never reads/changes a job, enqueues work, or generates. Failures are sanitized service errors.            |
 | `POST /api/package/{encodedPackageName}/compare/briefing?from=…&to=…`    | Builds evidence on the server and submits it privately. Returns `200` with a stored briefing, `202` with pending job identity/socket details, or a sanitized refusal. Can start paid generation; this is not a read. |
 
+SSR marks the two optional GETs as cache-only. A missing evidence input returns `204` with no payload.
+That is distinct from the briefing service returning `missing` after checking D1 for an exact match.
+
 Declaration comparison uses synchronous Effect data utilities within the collection workflow; it does not start a separate runtime. Optional dependencies override runtime dependencies with the same name. Dependency and install-script changes are sorted by name, and license lists are deduplicated and sorted. Export conditions and `typesVersions` retain their declared order because the first matching rule can affect resolution. A missing declaration remains distinct from an explicit `null`.
 
 Package-surface projections in the browser also use synchronous Effect data utilities.
@@ -336,10 +339,10 @@ Server prefetch uses Effect workflows. Vue Query keeps ownership of cached data.
 are not successful are removed after declaration prefetch, so the browser can recover.
 
 After declarations resolve, optional stored notes and measurements share a 100 ms server-rendering budget.
-Eligible reviewed comparisons start measurements alongside the stored-note read. Other comparisons start
-them only after an exact stored-note hit. Timely results populate the render cache. At the deadline, the
-stored request is aborted and isolated measurement queries are cancelled and cleared. Late completions cannot
-change the rendered cache or its cacheability. Browser queries load remaining evidence independently.
+Eligible reviewed comparisons request measurements alongside the stored-note lookup. Other comparisons request
+them only after an exact stored-note hit. These reads use fresh, committed evidence only. They do not start provider
+requests or wait for work already in progress. Timely results populate the render cache. On a miss or at the deadline,
+the browser loads the remaining data independently. Late results cannot change the rendered cache or its cacheability.
 
 Missing bindings, transport or upstream failures, and protocol violations become sanitized service failures. There is no fallback to browser-side collection or generation.
 
@@ -490,26 +493,24 @@ sequenceDiagram
   participant Briefing as Briefing service/job
   Nuxt->>Registry: Resolve both declaration manifests concurrently
   Registry-->>Nuxt: Resolved versions and declarations
-  par Reviewed inventory entry with qualifying declarations
-    Nuxt->>Evidence: GET measurements independently of stored notes
-    Evidence-->>Nuxt: Available measurements and explicit coverage gaps
+  par Reviewed comparison with qualifying declarations
+    Nuxt->>Evidence: Read measurements from cache
+    Evidence-->>Nuxt: Measurements or cache miss
   and Read-only stored-result lookup
-  Nuxt->>Evidence: Build packet for a read-only stored-result lookup
-  Evidence-->>Nuxt: Server-built packet
-  Nuxt->>Briefing: Read D1 by evidence hash (no job lookup or mutation)
-  alt Validated stored success
-    Briefing-->>Nuxt: available
-    opt Measurements not already prefetched
-      Nuxt->>Evidence: GET measurements
-      Evidence-->>Nuxt: Measurement comparison and summaries
+    Nuxt->>Evidence: Rebuild exact packet from cache
+    alt Required evidence is cached
+      Evidence-->>Nuxt: Server-built packet
+      Nuxt->>Briefing: Read D1 by evidence hash (no job lookup or mutation)
+      Briefing-->>Nuxt: Available, missing, or service error
+      opt Stored result found; measurements not already requested
+        Nuxt->>Evidence: Read measurements from cache
+        Evidence-->>Nuxt: Measurements or cache miss
+      end
+    else Evidence cache miss
+      Evidence-->>Nuxt: No payload; skip D1
     end
-    Note over Nuxt: Seed briefing query; successful measurements also make HTML cacheable
-  else Missing result or read failure
-    Briefing-->>Nuxt: missing or sanitized service error
-    Note over Nuxt: Do not submit or generate during SSR; keep HTML uncacheable
   end
-  end
-  Nuxt-->>Browser: Complete HTML and hydrated queries
+  Nuxt-->>Browser: HTML with timely cache hits; edge-cacheable only with both optional results
   Note over Browser: On a miss, resolved-version client queries continue independently
   opt No hydrated briefing result
     Browser->>Nuxt: POST briefing
@@ -536,7 +537,10 @@ The [Vue Query plugin](../../app/plugins/vue-query.ts) serializes SSR-prefetched
 
 Missing results and evidence/storage failures leave the browser's existing POST flow in place. Failed SSR measurement state is removed rather than sent to the browser.
 
-SSR never submits a briefing, looks up or changes a job, or generates AI notes. Browser and crawler GETs use the same measurement policy and substantive facts. Measurement reads reuse the evidence object's existing provider caches, shared in-progress work, admission limits, and provider deadlines; see [evidence collection](evidence.md). This adds no whole-request deadline or account-wide collection budget. Measurement success alone does not make HTML edge-cacheable.
+SSR never submits a briefing, looks up or changes a job, or generates AI notes. Browser and crawler GETs use the
+same SSR policy. Browser measurement requests can collect or share work on a miss. SSR reads use the same
+[evidence cache](evidence.md#cache-keys-coalescing-expiry-and-storage-failures) but do not take a collection
+permit. Measurement success alone does not make HTML edge-cacheable.
 
 ## Edge response caching
 

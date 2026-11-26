@@ -21,6 +21,7 @@ import {
 
 import {
   EvidenceCacheError,
+  EvidenceCacheMiss,
   EvidenceStorageCorruptionError,
   EvidenceStorageError,
 } from '../../server/comparison/evidence/errors';
@@ -115,6 +116,30 @@ export class SqlEvidenceCache implements ComparisonEvidenceCache {
       throw new EvidenceStorageError({ operation: 'initialize', cause });
     }
   }
+
+  /** A committed, fresh snapshot only: never clean up, join, or execute a loader. */
+  readonly cacheOnly: ComparisonEvidenceCache = {
+    load: <T>(key: string, _loader: () => Promise<T>, options: ComparisonEvidenceCacheOptions<T>): Promise<T> =>
+      runCachePromise(
+        Effect.gen({ self: this }, function* () {
+          const cached = yield* currentTimeMillis.pipe(
+            Effect.flatMap((now) => Effect.try({ try: () => this.read(key, now, false), catch: (cause) => cause })),
+            Effect.mapError((cause) => new EvidenceCacheError({ cause })),
+          );
+
+          if (!cached.found) {
+            yield* observeCacheDecision(options, 'miss');
+
+            return yield* new EvidenceCacheError({ cause: new EvidenceCacheMiss() });
+          }
+
+          const value = yield* validateValue(cached.value, options);
+          yield* observeCacheDecision(options, 'hit');
+
+          return value;
+        }),
+      ),
+  };
 
   load<T>(key: string, loader: () => Promise<T>, options: ComparisonEvidenceCacheOptions<T>): Promise<T> {
     const lookup = Effect.gen({ self: this }, function* () {
@@ -225,7 +250,7 @@ export class SqlEvidenceCache implements ComparisonEvidenceCache {
     return runCachePromise<T>(population);
   }
 
-  private read(key: string, now: number): CachedValue {
+  private read(key: string, now: number, deleteExpired = true): CachedValue {
     return Effect.gen({ self: this }, function* () {
       const row = yield* storageOperation('read', () =>
         this.db.select().from(evidenceRecords).where(eq(evidenceRecords.key, key)).get(),
@@ -235,7 +260,7 @@ export class SqlEvidenceCache implements ComparisonEvidenceCache {
       yield* Effect.fromResult(validateMetadata(row));
 
       if (!Predicate.isNull(row.expiresAt) && Number.isLessThanOrEqualTo(row.expiresAt, now)) {
-        yield* Effect.try({ try: () => this.delete(key), catch: (cause) => cause });
+        if (deleteExpired) yield* Effect.try({ try: () => this.delete(key), catch: (cause) => cause });
 
         return { found: false } as const;
       }

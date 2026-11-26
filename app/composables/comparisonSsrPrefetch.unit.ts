@@ -82,7 +82,7 @@ describe('prefetchStoredComparison', () => {
     expect(request).toHaveBeenCalledWith(
       expect.any(String),
       expect.objectContaining({
-        headers: { 'x-comparison-ssr-deadline': '123456' },
+        headers: { 'x-comparison-ssr-deadline': '123456', 'x-comparison-evidence-cache-only': '1' },
         signal,
       }),
     );
@@ -193,6 +193,28 @@ describe('prefetchStoredComparison', () => {
       expect(fixture.queryClient.getQueryData(packageBriefingQueryKey(PACKAGE, FROM, TO))).toBeUndefined();
       expect(fixture.event.context.comparisonHtmlCacheable).toBeUndefined();
       expect(fixture.readStoredBriefing).toHaveBeenCalledTimes(1);
+      expect(fixture.prefetchMeasurements).not.toHaveBeenCalled();
+    } finally {
+      fixture.queryClient.clear();
+    }
+  });
+
+  it('leaves a cold evidence-input miss unhydrated without treating it as a stored D1 miss', async () => {
+    const fixture = createPrefetchFixture(missing);
+    const fetcher: H3Event$Fetch = vi.fn().mockResolvedValue(undefined);
+
+    try {
+      await prefetchStoredComparison({
+        ...fixture,
+        readStoredBriefing: (signal, deadlineAt) =>
+          readStoredComparisonBriefing(fetcher, PACKAGE, FROM, TO, signal, deadlineAt),
+        packageName: PACKAGE,
+        from: FROM,
+        to: TO,
+      });
+
+      expect(fixture.queryClient.getQueryData(packageBriefingQueryKey(PACKAGE, FROM, TO))).toBeUndefined();
+      expect(fixture.event.context.comparisonHtmlCacheable).toBeUndefined();
       expect(fixture.prefetchMeasurements).not.toHaveBeenCalled();
     } finally {
       fixture.queryClient.clear();

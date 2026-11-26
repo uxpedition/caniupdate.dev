@@ -5,6 +5,10 @@ import { describe, expect, it, vi } from 'vitest';
 import { toValue } from 'vue';
 
 import type { PackageMeasurementsResponse } from '#shared/comparison/comparison.defs';
+import {
+  EVIDENCE_CACHE_ONLY_HEADER,
+  EVIDENCE_CACHE_ONLY_VALUE,
+} from '#shared/comparison/evidence/packageEvidence.defs';
 
 import { declarationsFixture, measurementsFixture } from './comparisonQueryFixtures.harness';
 import { packageComparisonQueryOptions } from './packageComparisonQueryOptions';
@@ -93,6 +97,33 @@ describe('measurement query boundary', () => {
       .fn()
       .mockResolvedValueOnce({ ...response, privateInventory: 'PRIVATE_PAYLOAD' })
       .mockResolvedValue(response);
+
+    const options = packageMeasurementsQueryOptions(request, '@scope/pkg', '1.0.0', '2.0.0');
+
+    try {
+      await expect(prefetchPackageMeasurements(request, client, '@scope/pkg', '1.0.0', '2.0.0')).resolves.toBe(false);
+      expect(client.getQueryState(toValue(options.queryKey))).toBeUndefined();
+      await expect(client.fetchQuery(options)).resolves.toEqual(response);
+      expect(client.getQueryState(toValue(options.queryKey))?.status).toBe('success');
+    } finally {
+      client.clear();
+    }
+  });
+
+  it('leaves a cold SSR measurement pending and recovers through the ordinary browser query', async () => {
+    const client = new QueryClient();
+    const response = measurementsFixture();
+
+    const coldFetch: typeof unusedFetch = vi.fn().mockResolvedValue(undefined);
+    const browserFetch: typeof unusedFetch = vi.fn().mockResolvedValue(response);
+
+    const request: typeof unusedFetch = <T, R extends NitroFetchRequest>(
+      url: R,
+      options?: { headers?: HeadersInit },
+    ): Promise<T> =>
+      new Headers(options?.headers).get(EVIDENCE_CACHE_ONLY_HEADER) === EVIDENCE_CACHE_ONLY_VALUE
+        ? coldFetch<T, R>(url)
+        : browserFetch<T, R>(url);
 
     const options = packageMeasurementsQueryOptions(request, '@scope/pkg', '1.0.0', '2.0.0');
 

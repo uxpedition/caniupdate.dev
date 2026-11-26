@@ -1,8 +1,9 @@
 import { Effect } from 'effect';
 import { HttpClient, HttpClientResponse } from 'effect/http';
 import { TestClock } from 'effect/testing';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 
+import { JsonConsoleLoggerLayer } from '../../../shared/telemetry/logging';
 import { bundlephobiaSizeUrl } from '../../httpDependencies/bundlephobia/client';
 import { getPackageBundleSize } from './bundleSize';
 
@@ -78,5 +79,31 @@ describe('getPackageBundleSize', () => {
       },
       to: { provider: 'bundlephobia', url: bundlephobiaSizeUrl('widget', '2.0.0'), status: 'available', size: 250 },
     });
+  });
+
+  it('distinguishes a provider rate limit from malformed evidence without logging the body', async () => {
+    const log = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+
+    try {
+      const result = await Effect.runPromise(
+        measure((version) => ({
+          status: version === '1.0.0' ? 429 : 200,
+          body: { message: 'PRIVATE_BUNDLE_RESPONSE' },
+        })).pipe(Effect.provide(JsonConsoleLoggerLayer)),
+      );
+
+      expect(result).toMatchObject({ from: { status: 'unavailable' }, to: { status: 'unavailable' } });
+
+      const lines = log.mock.calls.map(([line]) => String(line)).join('\n');
+
+      expect(lines).toContain('"message":"evidence.provider.completed"');
+      expect(lines).toContain('"providerStatus":"429"');
+      expect(lines).toContain('"reason":"invalid-response"');
+      expect(lines).toMatch(/"durationMs":"\d+"/);
+      expect(lines).toMatch(/"traceId":"[0-9a-f]{32}"/);
+      expect(lines).not.toContain('PRIVATE_BUNDLE_RESPONSE');
+    } finally {
+      log.mockRestore();
+    }
   });
 });
