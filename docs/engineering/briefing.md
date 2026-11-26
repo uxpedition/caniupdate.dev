@@ -108,7 +108,7 @@ The separate [`GET /api/package/{packageName}/compare/briefing` route](../../ser
 
 The read RPC does not look up or change a `BriefingJob`, enqueue work, or require AI provider settings. The route returns strict `missing` or `available`. Evidence, D1, and protocol failures return sanitized `503`, never `missing`.
 
-Server-side rendering (SSR) uses this route to fill the existing briefing query only when a result is available. It never invokes the POST query function or starts generation. Rebuilding the packet can still collect evidence; the read RPC itself is D1-only.
+Server-side rendering (SSR) uses this route to fill the existing briefing query only when a result arrives within the shared 100 ms optional-evidence budget. It never invokes the POST query function or starts generation. Rebuilding the packet can still collect evidence; the read RPC itself is D1-only. When the budget expires, rendering proceeds with declarations and the browser loads optional evidence independently. See [server prefetch](overview.md#public-comparison-contracts).
 
 ## Trace correlation and diagnostics
 

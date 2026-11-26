@@ -5,7 +5,8 @@ import { computed, ref } from 'vue';
 import type { DeclarationChange } from '#shared/comparison/comparison.defs';
 import DependencyComparisonLink from '~/components/comparison/DependencyComparisonLink.vue';
 import RowViewport from '~/components/comparison/RowViewport.vue';
-import HoverPopover from '~/components/element/HoverPopover.vue';
+import UiBadge from '~/components/ui/UiBadge.vue';
+import UiPopover from '~/components/ui/UiPopover.vue';
 
 import { dependencyChangeGroups, dependencyDisclosure } from './dependencyPresentation';
 
@@ -17,20 +18,25 @@ const groups = computed(() => dependencyChangeGroups(props.changes));
 </script>
 
 <template>
-  <div class="mb-4 rounded-[6px] bg-muted p-4.5 text-xs leading-[1.7] text-foreground">
+  <div
+    class="mb-4 flex flex-wrap items-center gap-2 rounded-lg border border-border bg-card p-3 text-xs text-foreground"
+  >
     <template v-if="changes.length">
       <template v-for="(group, index) in groups" :key="group.kind">
-        <span v-if="Num.isGreaterThan(index, 0)">, </span>
-        <HoverPopover
+        <span v-if="Num.isGreaterThan(index, 0)" class="sr-only">, </span>
+        <UiPopover
           v-if="group.entries.length"
           :open="Equal.equals(openGroup, group.kind)"
           :label="`${group.label} dependencies`"
+          :ui="{ trigger: 'rounded focus-visible:outline-ring', content: 'bg-popover text-popover-foreground' }"
           @update:open="openGroup = dependencyDisclosure({ current: openGroup, group: group.kind, open: $event })"
         >
           <template #trigger>
-            {{
-              `${group.entries.length}${Num.Equivalence(index, 0) ? (Num.Equivalence(group.entries.length, 1) ? ' dependency' : ' dependencies') : ''} ${group.label}`
-            }}
+            <UiBadge color="change">
+              {{
+                `${group.entries.length}${Num.Equivalence(index, 0) ? (Num.Equivalence(group.entries.length, 1) ? ' dependency' : ' dependencies') : ''} ${group.label}`
+              }}
+            </UiBadge>
           </template>
           <RowViewport :count="group.entries.length" rows="li" :label="`${group.label} dependencies`">
             <ul class="space-y-1">
@@ -51,8 +57,8 @@ const groups = computed(() => dependencyChangeGroups(props.changes));
               </li>
             </ul>
           </RowViewport>
-        </HoverPopover>
-        <span v-else> 0<template v-if="Num.Equivalence(index, 0)"> dependencies</template> {{ group.label }} </span>
+        </UiPopover>
+        <UiBadge v-else>0<template v-if="Num.Equivalence(index, 0)"> dependencies</template> {{ group.label }}</UiBadge>
       </template>
     </template>
     <template v-else>No dependency declaration changes</template>

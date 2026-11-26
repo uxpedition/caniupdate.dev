@@ -36,14 +36,14 @@ export const LARGE_FROM = '3.4.38';
 
 export const LARGE_TO = '3.5.13';
 
-/** Offset from the documented 8790/8791/5173 so the scenario can run beside a live development session. */
+/** Separate from the development ports so the scenario can run beside a live development session. */
 export const EVIDENCE_PORT = 8890;
 
 export const BRIEFING_PORT = 8891;
 
 export const FRONTEND_PORT = 5273;
 
-/** Offset from the documented 9230, so a live session's inspector ports stay free. */
+/** Separate from the development inspector ports so both sessions can run together. */
 export const INSPECTOR_BASE = 9330;
 
 export const FRONTEND_ORIGIN = `http://localhost:${FRONTEND_PORT}`;

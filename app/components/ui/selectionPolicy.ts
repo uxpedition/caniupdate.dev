@@ -8,11 +8,6 @@ export const isPositive = Number.isGreaterThan(0);
 export const nullableSelection = (value: string | null | undefined): string | null =>
   Option.getOrNull(Option.fromNullishOr(value));
 
-const emptySearchTerm = () => '';
-
-export const initialSearchTerm = (value: string | null | undefined): string =>
-  Option.getOrElse(Option.fromNullishOr(value), emptySearchTerm);
-
 export const hasSearchTerm = (value: string): boolean => String.isNonEmpty(String.trim(value));
 
 export const isEmptySearchTerm = (value: string): boolean => String.isEmpty(String.trim(value));
@@ -30,8 +25,6 @@ const indexOption = (
 // Rendering resolves duplicate values to the last option; selected labels use the first match.
 export const indexOptions = (options: readonly SelectOption[]): MutableHashMap.MutableHashMap<string, SelectOption> =>
   Array.reduce(options, MutableHashMap.empty<string, SelectOption>(), indexOption);
-
-export const optionLabel = Option.flatMap((option: SelectOption) => Option.fromNullishOr(option.label));
 
 const noSeparator = () => false;
 

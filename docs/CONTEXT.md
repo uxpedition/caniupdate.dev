@@ -16,6 +16,7 @@ An **ADR** (Architecture Decision Record) explains a decision whose complexity, 
 ## Current engineering documents
 
 - [System overview](engineering/overview.md).
+- [Interface design standards and component contracts](engineering/design-system.md).
 - [Evidence collection and storage](engineering/evidence.md).
 - [Briefing architecture](engineering/briefing.md).
 
@@ -24,6 +25,7 @@ An **ADR** (Architecture Decision Record) explains a decision whose complexity, 
 Read an ADR for the reasons, constraints, and evidence behind a choice:
 
 - [Effect application model](engineering/adrs/effect-application-model.md).
+- [App-owned UI foundation](engineering/adrs/app-owned-ui-foundation.md).
 - [Cache lifetimes](engineering/adrs/evidence-cache-lifetimes.md).
 - [Briefing identity](engineering/adrs/briefing-evidence-identity.md).
 - [Durable generation ownership](engineering/adrs/durable-briefing-ownership.md).
@@ -83,4 +85,4 @@ Before deleting an old report or runbook, move any still-useful procedures and r
 
 Git keeps the old files; do not make archive copies.
 
-When moving a document, update links to it and relative links inside it. The [artifact-grilling output guidance](../.agents/skills/grill-with-artifacts/OUTPUTS.md) follows this organization.
+When moving a document, update links to it and relative links inside it.

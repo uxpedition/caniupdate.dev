@@ -10,8 +10,9 @@ import { packageBriefingQueryKey, type PackageBriefingResponse } from '~/composa
 type NuxtRequestFetch = H3Event$Fetch | $Fetch;
 
 type StoredComparisonPrefetch = {
-  readonly readStoredBriefing: () => Promise<StoredBriefingResult>;
+  readonly readStoredBriefing: (signal: AbortSignal, deadlineAt: number) => Promise<StoredBriefingResult>;
   readonly prefetchMeasurements: () => Promise<boolean>;
+  readonly hydrateMeasurements?: () => void;
   readonly queryClient: QueryClient;
   readonly event: Pick<H3Event, 'context'>;
   readonly packageName: string;
@@ -19,21 +20,11 @@ type StoredComparisonPrefetch = {
   readonly to: string;
 };
 
+const OPTIONAL_SSR_BUDGET_MS = 100;
+
 const isBlankSelector = flow(String.trim, String.isEmpty);
 
 const measurementRejected = (): false => false;
-
-const startReviewedMeasurements = Effect.fnUntraced(function* (
-  event: StoredComparisonPrefetch['event'],
-  prefetchMeasurements: StoredComparisonPrefetch['prefetchMeasurements'],
-) {
-  if (event.context.comparisonIndexable === true) {
-    // Invocation throws stay outside the stored-read recovery region; only Promise rejections become false.
-    return yield* Effect.sync(() => prefetchMeasurements().catch(measurementRejected));
-  }
-
-  return undefined;
-});
 
 const hydrateStoredComparison = Effect.fnUntraced(function* (
   stored: StoredBriefingResult,
@@ -58,26 +49,6 @@ const hydrateStoredComparison = Effect.fnUntraced(function* (
   return true;
 });
 
-const selectMeasurements = Effect.fnUntraced(function* (
-  prefetchMeasurements: StoredComparisonPrefetch['prefetchMeasurements'],
-  reviewed: Promise<boolean> | undefined,
-) {
-  if (reviewed !== undefined) return reviewed;
-
-  return yield* Effect.sync(() => prefetchMeasurements());
-});
-
-const markCompleteComparison = Effect.fnUntraced(function* (
-  event: StoredComparisonPrefetch['event'],
-  measurementsSucceeded: boolean,
-) {
-  if (measurementsSucceeded) {
-    yield* Effect.sync(() => {
-      event.context.comparisonHtmlCacheable = true;
-    });
-  }
-});
-
 // Encode the package once as one native URI segment, including the native malformed-surrogate failure.
 /** Fetch and strictly decode the stored result for the exact server-resolved comparison. */
 export const readStoredComparisonBriefing = async (
@@ -85,40 +56,74 @@ export const readStoredComparisonBriefing = async (
   packageName: string,
   from: string,
   to: string,
+  signal: AbortSignal,
+  deadlineAt: number,
 ): Promise<StoredBriefingResult> =>
   decodeStoredBriefingResult(
     await requestFetch<unknown>(`/api/package/${encodeURIComponent(packageName)}/compare/briefing`, {
       query: { from, to },
+      headers: { 'x-comparison-ssr-deadline': `${deadlineAt}` },
       retry: false,
+      signal,
     }),
   );
 
-/** Hydrate a public stored success; only a complete SSR comparison becomes edge-cacheable. */
-export const prefetchStoredComparison = async ({
-  readStoredBriefing,
-  prefetchMeasurements,
-  queryClient,
-  event,
-  packageName,
-  from,
-  to,
-}: StoredComparisonPrefetch): Promise<void> => {
-  if (isBlankSelector(packageName) || isBlankSelector(from) || isBlankSelector(to)) return;
+const hydrateOptionalComparison = Effect.fnUntraced(function* (
+  input: StoredComparisonPrefetch,
+  reviewedMeasurements: Promise<boolean> | undefined,
+  signal: AbortSignal,
+  deadlineAt: number,
+  deadline: Promise<undefined>,
+) {
+  const stored = yield* Effect.tryPromise({
+    try: () => Promise.race([input.readStoredBriefing(signal, deadlineAt), deadline]),
+    catch: (cause) => cause,
+  }).pipe(Effect.catch(() => Effect.succeed(undefined)));
 
-  const reviewedMeasurements = Effect.runSync(startReviewedMeasurements(event, prefetchMeasurements));
+  const storedAvailable =
+    stored !== undefined &&
+    (yield* hydrateStoredComparison(stored, input.queryClient, input.packageName, input.from, input.to));
 
-  // Native awaits preserve the library callback turns, including the finally await on a miss.
-  // Effect.promise adds a .then/resume boundary; runPromise adds another exit continuation.
-  try {
-    const stored = await readStoredBriefing();
+  const measurements =
+    reviewedMeasurements ??
+    (storedAvailable ? yield* Effect.sync(() => input.prefetchMeasurements().catch(measurementRejected)) : undefined);
 
-    if (!Effect.runSync(hydrateStoredComparison(stored, queryClient, packageName, from, to))) return;
+  if (measurements !== undefined) {
+    const succeeded = yield* Effect.promise(() => Promise.race([measurements, deadline]));
 
-    const measurementsSucceeded = await Effect.runSync(selectMeasurements(prefetchMeasurements, reviewedMeasurements));
-    Effect.runSync(markCompleteComparison(event, measurementsSucceeded));
-  } catch {
-    // Evidence, storage, or protocol failures opt out of caching and preserve the browser's existing POST path.
-  } finally {
-    await reviewedMeasurements;
+    if (succeeded === true) {
+      yield* Effect.sync(() => {
+        input.hydrateMeasurements?.();
+
+        if (storedAvailable) input.event.context.comparisonHtmlCacheable = true;
+      });
+    }
   }
-};
+});
+
+const storedComparisonPrefetch = Effect.fnUntraced(function* (input: StoredComparisonPrefetch) {
+  if (isBlankSelector(input.packageName) || isBlankSelector(input.from) || isBlankSelector(input.to)) return;
+
+  const reviewedMeasurements =
+    input.event.context.comparisonIndexable === true
+      ? yield* Effect.sync(() => input.prefetchMeasurements().catch(measurementRejected))
+      : undefined;
+
+  const controller = new AbortController();
+  const deadline = Promise.withResolvers<undefined>();
+  const deadlineAt = Date.now() + OPTIONAL_SSR_BUDGET_MS;
+  const timer = setTimeout(() => deadline.resolve(undefined), OPTIONAL_SSR_BUDGET_MS);
+
+  yield* hydrateOptionalComparison(input, reviewedMeasurements, controller.signal, deadlineAt, deadline.promise).pipe(
+    Effect.ensuring(
+      Effect.sync(() => {
+        clearTimeout(timer);
+        controller.abort();
+      }),
+    ),
+  );
+});
+
+/** Hydrate timely optional results; only a complete SSR comparison becomes edge-cacheable. */
+export const prefetchStoredComparison = (input: StoredComparisonPrefetch): Promise<void> =>
+  Effect.runPromise(storedComparisonPrefetch(input));

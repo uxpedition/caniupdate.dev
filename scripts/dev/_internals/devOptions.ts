@@ -95,10 +95,10 @@ export const parseOptions = (argv: readonly string[]): Options => {
     built: false,
     migrateOnly: false,
     persistTo: '.wrangler/state',
-    evidencePort: 8790,
-    briefingPort: 8791,
-    frontendPort: 5173,
-    inspectorBase: 9230,
+    evidencePort: 5402,
+    briefingPort: 5403,
+    frontendPort: 5401,
+    inspectorBase: 5404,
   };
 
   for (let index = 0; index < argv.length; index += 1) {

@@ -297,20 +297,32 @@ Catalog query keys and eligibility also use synchronous Effect utilities. Search
 code units after trimming, using the browser's string-length measure. Metadata requires a nonempty
 trimmed package name. Vue keeps normalization lazy; Vue Query owns cache reuse and cancellation.
 
-The comparison form uses Effect to build version lookups, filter target versions and decide whether to navigate.
-Vue and Nuxt retain draft state, watchers and timers. Native navigation keeps its Promise timing and original errors.
-Native DOM calls move the form between the home page and header; Effect calculates eligibility and translations.
-Native division preserves the browser's handling of zero and non-finite dimensions.
+The comparison form uses Effect to build version lookups, filter To choices and decide whether to navigate.
+Vue and Nuxt retain draft state, watchers and timers. Real comparison transitions prefill the shared draft;
+successful submission does not clear it. Explicit edits, not incoming metadata or route seeds, invalidate
+dependent selections. Displayed evidence remains route-owned. Native navigation keeps its Promise timing
+and original errors. Native DOM calls move the form between home and header; Effect calculates eligibility
+and translations. Native division preserves zero and non-finite dimensions.
 
-Select and Combobox use Effect for option lookups, selected values and search decisions.
-Vue keeps local state and watcher timing. Reka UI renders popovers and virtualized lists.
-Native DOM calls and Vue's nextTick keep focus timing.
+UiSelectMenu and UiCombobox use Effect for option lookups, selected values and search decisions.
+Vue keeps local state and watcher timing. Reka renders popovers and virtualized lists; native DOM calls
+and Vue's nextTick keep focus timing. Generic controls own no package queries or comparison meaning.
 
 Page and identity decisions use synchronous Effect data utilities. Query hooks are created before the first
 await. Resolved declaration versions drive measurement and briefing queries independently. After server
 prefetch, measurement presentation reads the request cache without changing the query observer's state.
 Redirect decisions compare the raw URL path with the resolved identity. Navigation keeps the current query
 and fragment.
+
+The independent publication-time observer is also created before the first await and is enabled only in
+the browser for declaration-resolved exact releases. Dates come from bounded npm publication evidence,
+not selection metadata or collection timestamps. Its failure never invalidates the comparison.
+See [publication dates](evidence.md#npm-publication-dates).
+
+The comparison reading order is At a glance, supplementary AI notes, Quick comparison, then Evidence &
+details. Existing evidence IDs and native links remain stable; citations open their required disclosures,
+including direct fragments and late-rendered targets. The [design standards](design-system.md) own tokens,
+component contracts, layout and interaction rules.
 
 Route selectors, validation and titles use synchronous Effect utilities. Vue keeps route reads lazy and owns
 the client path watcher. Nuxt registers page metadata. Shell setup does not wait for comparison queries;
@@ -320,11 +332,14 @@ Briefing presentation selects server-seeded cache data, pending state and source
 Vue Query remains the cache owner. Query callbacks publish job status synchronously; Vue's watcher resets
 it when the query key changes.
 
-Server prefetch decisions use synchronous Effect programs. Vue Query keeps ownership of cached data.
-Only cache entries that are not successful are removed after declaration prefetch, so the browser can recover.
-For eligible reviewed comparisons, measurements start before the stored-note read and finish even if that read
-misses or fails. Other comparisons prefetch measurements only after an exact stored-note hit has filled the
-briefing cache. Native Promise continuations preserve request timing and original errors.
+Server prefetch uses Effect workflows. Vue Query keeps ownership of cached data. Only cache entries that
+are not successful are removed after declaration prefetch, so the browser can recover.
+
+After declarations resolve, optional stored notes and measurements share a 100 ms server-rendering budget.
+Eligible reviewed comparisons start measurements alongside the stored-note read. Other comparisons start
+them only after an exact stored-note hit. Timely results populate the render cache. At the deadline, the
+stored request is aborted and isolated measurement queries are cancelled and cleared. Late completions cannot
+change the rendered cache or its cacheability. Browser queries load remaining evidence independently.
 
 Missing bindings, transport or upstream failures, and protocol violations become sanitized service failures. There is no fallback to browser-side collection or generation.
 

@@ -1,4 +1,11 @@
-import { String } from 'effect';
+import { Option, String } from 'effect';
+
+export const TAG_OPTION_PREFIX = 'tag:';
+
+export const VERSION_OPTION_PREFIX = 'version:';
+
+export const versionSelectionLabel = (value: string | null) =>
+  Option.fromNullOr(value).pipe(Option.map(String.replace(/^(?:tag:|version:)/, '')), Option.getOrUndefined);
 
 export interface ComparisonFormDraft {
   searchTerm: string;
@@ -37,11 +44,3 @@ export const emptyComparisonFormDraft = (): ComparisonFormDraft => ({
 // Native URI encoding keeps a scoped name in one segment and preserves malformed-surrogate URIError.
 export const comparisonPath = ({ packageName, fromVersion, toVersion }: ComparisonRouteIdentity): string =>
   String.concat(String.concat('/', encodeURIComponent(packageName)), `/${fromVersion}...${toVersion}`);
-
-// Vue observes these writes on the existing proxy, including their order; replacing/assigning a new draft differs.
-export const resetComparisonFormDraft = (draft: ComparisonFormDraft): void => {
-  draft.fromVersionSelection = null;
-  draft.toVersionSelection = null;
-  draft.selectedPackage = null;
-  draft.searchTerm = '';
-};

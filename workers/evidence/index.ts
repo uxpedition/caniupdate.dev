@@ -14,6 +14,7 @@ import type { ComparisonEvidenceServices } from '../../server/comparison/evidenc
 import type { BriefingEvidence } from '../../shared/comparison/briefing/briefing.defs';
 import type { PackageMeasurementsResponse } from '../../shared/comparison/comparison.defs';
 import { PackageMetadataRequestSchema, PackageNameSchema } from '../../shared/comparison/package/package.defs';
+import { PackagePublicationTimesRequestSchema } from '../../shared/comparison/package/publicationTimes.defs';
 import { runWithTelemetry } from '../../shared/telemetry/telemetry';
 import { comparisonTelemetryAttributes } from '../../shared/telemetry/telemetryComparison';
 import { decodeTelemetryHeaders } from '../../shared/telemetry/telemetryConfig.defs';
@@ -42,6 +43,7 @@ import {
   ResponseCapacityError,
 } from './admission';
 import { getCachedPackageMetadata } from './metadata';
+import { getCachedPublicationTimes, projectPublicationTimes } from './publicationTimes';
 import { SqlEvidenceCache } from './store';
 
 // These globals belong to workerd; keep their types local instead of replacing Node's globals.
@@ -67,9 +69,18 @@ const decodeEvidenceRequest = Schema.decodeUnknownEffect(Schema.fromJsonString(E
 
 const decodeMetadataRequest = Schema.decodeUnknownEffect(Schema.fromJsonString(PackageMetadataRequestSchema));
 
+const decodePublicationRequest = Schema.decodeUnknownEffect(
+  Schema.fromJsonString(PackagePublicationTimesRequestSchema),
+  {
+    onExcessProperty: 'error',
+  },
+);
+
 const startsWithJsonContentType = String.startsWith('application/json');
 
-const isEvidencePath = Schema.is(Schema.Literals(['/measurements', '/briefing-evidence', '/metadata']));
+const isEvidencePath = Schema.is(
+  Schema.Literals(['/measurements', '/briefing-evidence', '/metadata', '/publication-times']),
+);
 
 const isBelowServerError = (status: number) => !Number.Number.isNaN(status) && Number.isLessThan(status, 500);
 
@@ -98,10 +109,16 @@ const archiveAdmission = new BoundedArchiveAdmission();
 
 const responseAdmission = new BoundedResponseAdmission();
 
+// Optional publication lookups must not consume collection capacity.
+const publicationAdmission = new BoundedResponseAdmission();
+
 // Coalesced callers share work, but their request bodies and eventual responses still occupy memory.
 const MAX_PENDING_EVIDENCE_REQUESTS = 16;
 
 const requestAdmission = new BoundedResponseAdmission(MAX_PENDING_EVIDENCE_REQUESTS, 'request');
+
+// Coalesced publication callers also need their own bound, separate from core evidence requests.
+const publicationRequestAdmission = new BoundedResponseAdmission(MAX_PENDING_EVIDENCE_REQUESTS, 'request');
 
 /** Failure classification for one request; the response status alone cannot distinguish storage from capacity. */
 type RequestFailure = { reason?: EvidenceFailureReason };
@@ -203,7 +220,12 @@ export class PackageEvidence extends DurableObject<EvidenceEnv> {
     context: Context.Context<never>,
     failure: RequestFailure,
   ): Effect.Effect<Response> {
-    return requestAdmission.withPermit(this.#handle(request, identity, context, failure)).pipe(
+    return Effect.try(() => new URL(request.url).pathname).pipe(
+      Effect.flatMap((path) =>
+        (String.Equivalence(path, '/publication-times') ? publicationRequestAdmission : requestAdmission).withPermit(
+          this.#handle(request, path, identity, context, failure),
+        ),
+      ),
       Effect.catch((error) => {
         // Native adapters wrap failures once; classification and the backend response consume the original value.
         const cause = Cause.isUnknownError(error) ? error.cause : error;
@@ -215,10 +237,15 @@ export class PackageEvidence extends DurableObject<EvidenceEnv> {
     );
   }
 
-  #handle(request: Request, identity: Record<string, string>, ctx: Context.Context<never>, failure: RequestFailure) {
+  #handle(
+    request: Request,
+    path: string,
+    identity: Record<string, string>,
+    ctx: Context.Context<never>,
+    failure: RequestFailure,
+  ) {
     return Effect.gen({ self: this }, function* () {
-      // Web URL/header/response operations can throw; keep their raw failures in the request's error channel.
-      const path = yield* Effect.try(() => new URL(request.url).pathname);
+      // Web header/response operations can throw; keep their raw failures in the request's error channel.
       const method = yield* Effect.try(() => request.method);
 
       if (!String.Equivalence(method, 'POST') || !isEvidencePath(path)) {
@@ -236,6 +263,8 @@ export class PackageEvidence extends DurableObject<EvidenceEnv> {
       if (headersError !== null) return headersError;
 
       if (String.Equivalence(path, '/metadata')) return yield* this.#metadata(request);
+
+      if (String.Equivalence(path, '/publication-times')) return yield* this.#publicationTimes(request);
 
       const input = yield* Effect.tryPromise(() => readEvidenceInput(request));
 
@@ -289,6 +318,23 @@ export class PackageEvidence extends DurableObject<EvidenceEnv> {
           );
         }).pipe(Effect.flatten),
     );
+  }
+
+  #publicationTimes(request: Request): Effect.Effect<Response, Cause.UnknownError> {
+    return Effect.gen({ self: this }, function* () {
+      const input = yield* Effect.tryPromise(() => readPublicationInput(request));
+
+      if (input instanceof Response) return input;
+      const cache = this.#cache;
+
+      if (cache === undefined) return jsonError('Evidence storage unavailable', 503);
+
+      const index = yield* Effect.tryPromise(() =>
+        getCachedPublicationTimes(cache, input.packageName, publicationAdmission),
+      );
+
+      return yield* Effect.try(() => Response.json(projectPublicationTimes(index, input)));
+    });
   }
 
   // Provider requests never carry the caller's traceparent; only the private evidence request is traced across services.
@@ -406,6 +452,19 @@ async function readMetadataInput(request: Request) {
 
       return yield* decodeMetadataRequest(body);
     }).pipe(invalidMetadataResponse),
+  );
+}
+
+async function readPublicationInput(request: Request) {
+  return Effect.runPromise(
+    Effect.gen(function* () {
+      const body = yield* Effect.tryPromise({ try: () => request.text(), catch: (cause) => cause });
+      const byteLength = yield* Effect.try({ try: () => textEncoder.encode(body).byteLength, catch: (cause) => cause });
+
+      if (Number.isGreaterThan(byteLength, MAX_REQUEST_BYTES)) return jsonError('Request is too large', 413);
+
+      return yield* decodePublicationRequest(body);
+    }).pipe(invalidEvidenceResponse),
   );
 }
 

@@ -5,8 +5,10 @@ import { computed } from 'vue';
 
 import { useRouter, useState } from '#imports';
 import ComparisonForm from '~/components/comparison/ComparisonForm.vue';
-import Button from '~/components/element/Button.vue';
 import SiteFooter from '~/components/SiteFooter.vue';
+import SiteWordmark from '~/components/SiteWordmark.vue';
+import UiButton from '~/components/ui/UiButton.vue';
+import UiContainer from '~/components/ui/UiContainer.vue';
 
 const router = useRouter();
 
@@ -19,29 +21,34 @@ const isComparisonRoute = computed(() => isComparisonParams(router.currentRoute.
 
 <template>
   <div class="flex min-h-svh flex-col bg-background font-body text-foreground">
-    <Transition :appear="isComparisonRoute" name="comparison-content">
-      <nav :key="comparisonEntry" class="w-full border-b border-b-border/55" aria-label="Site navigation">
-        <div
-          class="mx-auto flex max-w-[1040px] flex-wrap items-center justify-between gap-6 px-10 py-[25px] text-[13px] leading-normal max-[900px]:gap-y-3 max-[700px]:gap-x-3 max-[700px]:px-5 max-[700px]:py-5 max-[700px]:text-[11px] max-[700px]:leading-normal"
-        >
-          <NuxtLink
+    <nav class="w-full border-b border-b-border/55" aria-label="Site navigation">
+      <UiContainer
+        :width="isComparisonRoute ? 'wide' : 'content'"
+        :class="isComparisonRoute ? 'py-4' : 'py-6'"
+        class="flex flex-wrap items-center justify-between gap-6 text-[13px] leading-normal max-[900px]:gap-y-3 max-[700px]:gap-x-3 max-[700px]:py-5"
+      >
+        <Transition :appear="isComparisonRoute" name="comparison-content">
+          <SiteWordmark :key="comparisonEntry" size="sm" />
+        </Transition>
+        <ComparisonForm
+          v-if="isComparisonRoute"
+          variant="header"
+          class="ml-auto min-w-0 max-w-[820px] flex-1 max-[900px]:order-3 max-[900px]:ml-0 max-[900px]:basis-full max-[900px]:max-w-none"
+        />
+        <div v-else class="flex gap-6 text-muted-foreground max-[700px]:gap-4">
+          <UiButton
             to="/"
-            class="font-mono font-semibold tracking-[-0.04em] hover:underline hover:underline-offset-4 focus-visible:outline-2 focus-visible:outline-offset-[5px] focus-visible:outline-ring"
-            >can i update<span class="text-change" aria-hidden="true">?</span></NuxtLink
+            color="neutral"
+            variant="outline"
+            size="sm"
+            :icon="BetweenVerticalStart"
+            :ui="{ leadingIcon: 'text-primary' }"
           >
-          <ComparisonForm
-            v-if="isComparisonRoute"
-            variant="header"
-            class="ml-auto min-w-0 max-w-[820px] flex-1 max-[900px]:order-3 max-[900px]:ml-0 max-[900px]:basis-full max-[900px]:max-w-none"
-          />
-          <div v-else class="flex gap-6 text-muted-foreground max-[700px]:gap-4">
-            <Button as-child size="sm">
-              <a href="/"><BetweenVerticalStart aria-hidden="true" />New comparison</a>
-            </Button>
-          </div>
+            New comparison
+          </UiButton>
         </div>
-      </nav>
-    </Transition>
+      </UiContainer>
+    </nav>
 
     <main class="flex-1">
       <slot />

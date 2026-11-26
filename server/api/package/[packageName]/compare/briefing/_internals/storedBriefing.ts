@@ -1,5 +1,5 @@
 import { Cause, Effect, Exit } from 'effect';
-import { createError } from 'h3';
+import { createError, getRequestHeader } from 'h3';
 import type { H3Event } from 'h3';
 
 import type { BriefingServiceBinding } from '#shared/cloudflare';
@@ -75,6 +75,13 @@ export const getStoredBriefing = (event: H3Event, identity: ComparisonIdentity):
       const evidence = yield* awaitStoredPromise(() =>
         getBriefingEvidence(event.context.cloudflare?.env?.PACKAGE_EVIDENCE, identity),
       ).pipe(classifyEvidenceFailure);
+
+      // Nitro's local fetch ignores abort signals; do not start a D1 RPC after the SSR budget.
+      const deadline = Number(getRequestHeader(event, 'x-comparison-ssr-deadline'));
+
+      if (Number.isSafeInteger(deadline) && deadline > 0 && Date.now() >= deadline) {
+        return yield* Effect.fail(createError({ statusCode: 408, statusMessage: 'SSR prefetch deadline expired' }));
+      }
 
       const service: BriefingServiceBinding | undefined = event.context.cloudflare?.env?.BRIEFING_SERVICE;
 

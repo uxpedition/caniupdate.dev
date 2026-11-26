@@ -84,7 +84,7 @@ async function verifyPassiveDependencyLink(
   browserName: string,
 ) {
   await page.goto(`${origin}/%40scope%2Fparent/1.0.0...2.0.0`);
-  await page.getByRole('button', { name: 'Dependencies', exact: true }).click();
+  await page.locator('#comparison-dependencies > h3 button').click();
   await page.getByRole('button', { name: '1 dependency updated', exact: true }).hover();
   const link = page.locator('a[href^="/resolve/"]');
   await link.waitFor({ state: 'visible' });

@@ -1,4 +1,4 @@
-import { Array, Cause, Effect, Exit, Number as EffectNumber, Option, Schema } from 'effect';
+import { Array, Cause, Effect, Exit, Match, Number as EffectNumber, Option, Schema } from 'effect';
 
 import {
   BRIEFING_EVIDENCE_MAX_BYTES,
@@ -21,6 +21,12 @@ import {
   ParsedPackageMetadataSchema,
   type ParsedPackageMetadata,
 } from '#shared/comparison/package/package.defs';
+import {
+  PackagePublicationTimesRequestSchema,
+  PackagePublicationTimesResponseSchema,
+  type PackagePublicationTimesRequest,
+  type PackagePublicationTimesResponse,
+} from '#shared/comparison/package/publicationTimes.defs';
 import { formatTraceparent } from '#shared/telemetry/traceContext.defs';
 import type { TraceContext } from '#shared/telemetry/traceContext.defs';
 
@@ -36,7 +42,7 @@ const EvidenceRequestSchema = Schema.Struct({
 
 export type PackageEvidenceRequest = typeof EvidenceRequestSchema.Type;
 
-export type PackageEvidencePath = 'measurements' | 'briefing-evidence';
+export type PackageEvidencePath = 'measurements' | 'briefing-evidence' | 'publication-times';
 
 export type PackageEvidenceClientFailureReason = 'binding-unavailable' | 'transport' | 'upstream' | 'protocol';
 
@@ -68,6 +74,16 @@ const decodeEvidenceRequest = Effect.fnUntraced(
 
 export const decodePackageEvidenceRequest = (value: PackageEvidenceRequest): PackageEvidenceRequest =>
   Effect.runSync(decodeEvidenceRequest(value));
+
+const decodePublicationRequest = Schema.decodeUnknownEffect(PackagePublicationTimesRequestSchema, {
+  errors: 'all',
+  onExcessProperty: 'error',
+});
+
+const decodePublicationResponse = Schema.decodeEffect(Schema.fromJsonString(PackagePublicationTimesResponseSchema), {
+  errors: 'all',
+  onExcessProperty: 'error',
+});
 
 const decodeBriefingEvidence = Schema.decodeEffect(Schema.fromJsonString(BriefingEvidenceSchema), { errors: 'all' });
 
@@ -212,7 +228,10 @@ const requestEvidence = Effect.fnUntraced(function* (
   rawRequest: PackageEvidenceRequest,
   traceContext?: TraceContext,
 ) {
-  const request = yield* decodeEvidenceRequest(rawRequest);
+  const request =
+    path === 'publication-times'
+      ? yield* decodePublicationRequest(rawRequest).pipe(mapProtocolFailure)
+      : yield* decodeEvidenceRequest(rawRequest);
 
   if (namespace === undefined) return yield* Effect.fail(new PackageEvidenceClientError('binding-unavailable'));
 
@@ -240,7 +259,12 @@ const requestEvidence = Effect.fnUntraced(function* (
       return yield* Effect.fail(new PackageEvidenceClientError('upstream', response.status));
     }
 
-    const maxBytes = path === 'briefing-evidence' ? BRIEFING_EVIDENCE_MAX_BYTES : undefined;
+    const maxBytes = Match.value(path).pipe(
+      Match.when('briefing-evidence', () => BRIEFING_EVIDENCE_MAX_BYTES),
+      Match.when('publication-times', () => 16 * 1024),
+      Match.orElse(() => undefined),
+    );
+
     const text = yield* readTextEffect(response, maxBytes);
 
     return { request, text };
@@ -306,6 +330,35 @@ export function getBriefingEvidence(
       }
 
       return evidence;
+    }),
+  );
+}
+
+export function getPackagePublicationTimes(
+  namespace: PackageEvidenceNamespace | undefined,
+  request: PackagePublicationTimesRequest,
+  traceContext?: TraceContext,
+): Promise<PackagePublicationTimesResponse> {
+  return Effect.runPromise(
+    Effect.gen(function* () {
+      const { request: decodedRequest, text } = yield* requestEvidence(
+        namespace,
+        'publication-times',
+        request,
+        traceContext,
+      );
+
+      const result = yield* decodePublicationResponse(text).pipe(mapProtocolFailure);
+
+      if (
+        result.packageName !== decodedRequest.packageName ||
+        result.from.version !== decodedRequest.from ||
+        result.to.version !== decodedRequest.to
+      ) {
+        return yield* Effect.fail(new PackageEvidenceClientError('protocol'));
+      }
+
+      return result;
     }),
   );
 }

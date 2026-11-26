@@ -1,6 +1,12 @@
 <script lang="ts">
 import { Boolean as Boolean_, Match } from 'effect';
 import { constFalse, constTrue, constVoid } from 'effect/Function';
+import type { HTMLAttributes } from 'vue';
+
+export interface UiPopoverUi {
+  trigger?: HTMLAttributes['class'];
+  content?: HTMLAttributes['class'];
+}
 
 const acceptsHover = Match.type<string>().pipe(Match.when('touch', constFalse), Match.orElse(constTrue));
 
@@ -10,9 +16,15 @@ const preventDefault = (event: Event) => event.preventDefault();
 
 <script setup lang="ts">
 import { PopoverContent, PopoverPortal, PopoverRoot, PopoverTrigger } from 'reka-ui';
-import { onBeforeUnmount, ref } from 'vue';
+import { onBeforeUnmount, ref, type VNode } from 'vue';
 
-defineProps<{ label: string }>();
+import { cn } from '~/utils/cn';
+
+defineOptions({ inheritAttrs: false });
+
+const props = defineProps<{ label: string; ui?: UiPopoverUi; class?: HTMLAttributes['class'] }>();
+
+defineSlots<{ trigger: () => VNode[]; default: () => VNode[] }>();
 
 const open = defineModel<boolean>('open', { required: true });
 
@@ -44,6 +56,16 @@ const enterHover = Boolean_.match({
 });
 
 const showOnHover = (event: PointerEvent) => enterHover(acceptsHover(event.pointerType));
+
+// Reka 2.10.5 toggles unconditionally in its trigger's bubble-phase click handler.
+// Capture the first click on a hover-open panel before that handler can close it.
+const persistHoverOpen = (event: MouseEvent) => {
+  if (openedByHover.value && open.value) {
+    event.stopPropagation();
+    cancelClose();
+    openedByHover.value = false;
+  }
+};
 
 const setOpen = (value: boolean) => {
   cancelClose();
@@ -81,9 +103,17 @@ onBeforeUnmount(cancelClose);
   <PopoverRoot :open="open" @update:open="setOpen">
     <PopoverTrigger
       type="button"
-      class="cursor-help underline decoration-dotted underline-offset-4 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
+      v-bind="$attrs"
+      :class="
+        cn(
+          'cursor-help underline decoration-dotted underline-offset-4 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring',
+          props.ui?.trigger,
+          props.class,
+        )
+      "
       @pointerenter="showOnHover"
       @pointerleave="scheduleClose"
+      @click.capture="persistHoverOpen"
     >
       <slot name="trigger" />
     </PopoverTrigger>
@@ -101,7 +131,12 @@ onBeforeUnmount(cancelClose);
           openedByHover = false;
           cancelClose();
         "
-        class="z-50 max-w-[min(480px,calc(100vw-24px))] rounded-md border border-neutral-300 bg-neutral-100 px-3 py-2 font-body text-xs leading-relaxed text-neutral-900 shadow-lg"
+        :class="
+          cn(
+            'z-50 max-w-[min(480px,calc(100vw-24px))] rounded-md border border-border bg-popover px-3 py-2 font-body text-xs leading-relaxed text-popover-foreground shadow-lg',
+            props.ui?.content,
+          )
+        "
       >
         <slot />
       </PopoverContent>

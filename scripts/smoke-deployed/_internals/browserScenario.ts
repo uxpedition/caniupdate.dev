@@ -372,11 +372,6 @@ const openHomepage = (page: Page, config: SmokeConfig, screenshot: string): Effe
     yield* playwrightCall('browser-interaction', () =>
       page.goto(config.frontendOrigin.href, { waitUntil: 'domcontentloaded' }),
     );
-    yield* playwrightCall('browser-interaction', () =>
-      page
-        .getByRole('heading', { name: 'Check what changes before you update an npm package.', exact: true })
-        .waitFor(),
-    );
     yield* verifyFooter(page, config);
     yield* waitForOpaqueSurface(page, 'h1');
     yield* waitForOpaqueSurface(page, '#package-search');

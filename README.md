@@ -2,7 +2,7 @@
 
 > See important npm package changes before you update.
 
-[![TypeScript 6.0.3 to 7.0.2 comparison in dark mode showing dependencies, bundle estimates, and security advisories](docs/images/typescript-comparison.png)](https://caniupdate.dev/)
+[![Homepage interface preview in the gray-white theme, with package search and From version and To version controls](docs/images/homepage.png)](https://caniupdate.dev/)
 
 - [Check it out](https://caniupdate.dev)
 - [Understand the results](docs/product/meaning-and-limitations.md)

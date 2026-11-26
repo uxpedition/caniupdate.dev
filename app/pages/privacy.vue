@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { definePageMeta, useSeoMeta } from '#imports';
+import SiteArticle from '~/components/SiteArticle.vue';
 
 definePageMeta({ layout: 'site' });
 
@@ -7,14 +8,11 @@ useSeoMeta({ title: 'Privacy · Can I Update?' });
 </script>
 
 <template>
-  <article
-    class="mx-auto max-w-[760px] px-10 py-12 text-sm leading-6 max-[700px]:px-5 max-[700px]:py-8 [&_h2]:mt-10 [&_h2]:mb-3 [&_h2]:text-lg [&_h2]:font-mono [&_h2]:font-semibold [&_h2]:uppercase [&_p]:my-3 [&_ul]:my-3 [&_ul]:list-disc [&_ul]:space-y-2 [&_ul]:pl-6 [&_a]:underline [&_a]:underline-offset-4 [&_a:focus-visible]:outline-2 [&_a:focus-visible]:outline-offset-4 [&_a:focus-visible]:outline-ring"
-  >
-    <header>
-      <h1 class="font-mono text-3xl font-semibold uppercase tracking-tight">Privacy</h1>
+  <SiteArticle title="Privacy">
+    <template #intro>
       <p class="text-muted-foreground">Last updated: 17 October 2026</p>
       <p>Here's what data we use and why.</p>
-    </header>
+    </template>
 
     <h2>Cookies and analytics</h2>
     <p>We don't use analytics or advertising trackers. No account or sign-in cookies are needed.</p>
@@ -70,5 +68,5 @@ useSeoMeta({ title: 'Privacy · Can I Update?' });
 
     <h2>Changes</h2>
     <p>We'll publish changes here with an updated revision date.</p>
-  </article>
+  </SiteArticle>
 </template>

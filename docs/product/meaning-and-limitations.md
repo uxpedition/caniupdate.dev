@@ -8,29 +8,23 @@ It compares packages, not your project. It shows facts to help you review an upd
 
 ## Start a comparison
 
-The homepage keeps the package and version form first. Below it, a short guide introduces the compared categories, followed by three steps: find a public npm package, pick two versions, and explore the changes to plan what to test.
+The homepage leads with package search, **From version**, **To version** and **Compare versions**. A compact **What gets compared?** disclosure explains the evidence and its limits. It is part of the initial HTML.
 
-The heading and form occupy most of the first screen, with the guide beginning near the bottom to show there is more to read. On shorter screens, the form keeps its natural height and the page scrolls.
-
-The guide has a lightly shaded background and rounded outer corners matching the form inputs. The four category panels have square corners and sit together with single-line dividers, without gaps or an outer inset. Their heading bands are shaded. The usage steps have simple left-hand rules instead of boxes.
-
-Both section headings use full-width shaded bands. The evidence note is plain text; the three usage steps keep their left-hand rules.
-
-The guide is part of the initial HTML. It leads with the available evidence and keeps limits beside the relevant categories, with a short note on coverage and compatibility. AI notes are supplementary; they are not required to use the factual comparison.
+After submission, the form stays filled in and moves into the site header. Editing it does not change the displayed facts until another comparison opens. Comparing a release with itself is valid, including two selectors that resolve to the same release.
 
 ## Read the comparison at a glance
 
-The header highlights three categories:
+Read the page in this order: **At a glance**, supplementary **AI migration notes**, **Quick comparison**, then **Evidence & details**. At a glance highlights three categories:
 
 - **Dependencies:** Changes to the required and optional dependencies listed by the package.
 - **Gzip estimate:** Changes to Bundlephobia's estimate of the compressed bundle size for the package on its own.
 - **Security:** Known security issues that OSV, an advisory database, matches to the selected versions.
 
-A separate warning shows changes to the package's stated Node requirements. If the minimum rises, people using older Node versions may need to upgrade. Not everyone will.
+A separate notice shows changes to the package's stated Node requirements. If the minimum rises, people using older Node versions may need to upgrade. Not everyone will.
 
-Select a header tile to open its details in the comparison table. The table also shows other package declarations and measurements.
+The overview is a reading aid, not navigation. Quick comparison includes all compared categories. Expand the relevant rows under Evidence & details for declarations, lists, source excerpts and inspection coverage.
 
-The page header names the package and exact releases. The overview adds before-and-after values in each tile. These are factual labels, not an AI-generated summary. When measurements are missing, the overview says so rather than treating them as unchanged.
+The page header names the package and exact From and To releases. The overview adds factual values for each side, not an AI-generated summary. When measurements are missing, it says so rather than treating them as unchanged.
 
 Open **Fact sources & collection times** for links to each package version on npmx.dev, available Bundlephobia estimates, and matched advisory records. Package declarations are still collected from the npm registry. Collection times appear only when the evidence supplies them. An advisory's modification date is not the time we collected it.
 
@@ -48,6 +42,8 @@ The [About page](../../app/pages/about.vue) explains these sources and limits pu
 Sources can fail or return incomplete evidence. Collection limits can also leave gaps. Other evidence can remain available when one source is missing. A missing result does not mean nothing changed or an issue was fixed.
 
 A collection or retrieval date describes when evidence was fetched. A release date describes publication, not the latest check. Some evidence is cached, and upstream sources can lag or change. Reopening a comparison does not guarantee every source is current.
+
+Publication dates belong to the exact release shown above them. They load separately in the browser and can be unavailable when npm omits a timestamp or its response exceeds collection limits. This does not delay the comparison or replace a release date with a collection date. See the [publication-time source and limits](../engineering/evidence.md#npm-publication-dates).
 
 AI notes can be reused when the collected evidence matches. They are not a new independent check each time the page opens. See [evidence collection and cache rules](../engineering/evidence.md#cache-keys-coalescing-expiry-and-storage-failures) and [briefing identity](../engineering/briefing.md#evidence-identity-and-private-submission) for implementation details.
 
@@ -89,7 +85,7 @@ An advisory difference means OSV found different matches for the two versions. T
 
 Expand **Security advisories** to see a table for each version. Each match links to its specific OSV record and includes a summary when available. The tables show coverage separately: no known matches with complete coverage is different from missing or incomplete results. Matches remain linked even when their details could not be retrieved.
 
-The summary above the tables shows matches **only in previous**, **only in new**, and **present in both**. Open a nonzero count to see which advisories it includes. Records identified as the same issue count once in this summary. If coverage is incomplete, one-sided matches are labelled **unconfirmed** instead. Confirmed shared matches still appear, but the list may not include every shared issue.
+The summary above the tables groups matches found only in the From version, only in the To version, or in both. Open a nonzero count to see which advisories it includes. Records identified as the same issue count once in this summary. If coverage is incomplete, one-sided matches are labelled **unconfirmed** instead. Confirmed shared matches still appear, but the list may not include every shared issue.
 
 An issue matched only to the target version does not, by itself, prove that version introduced it. **Missing or incomplete coverage cannot prove that an issue was fixed or that a package is safe.**
 

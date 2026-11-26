@@ -6,12 +6,13 @@ import type { RouteLocationNormalized } from 'vue-router';
 import { navigateTo, useNuxtApp, useRouter } from '#imports';
 import { rateLimitMessage } from '#shared/request/rateLimit.defs';
 import { comparisonTelemetryAttributes } from '#shared/telemetry/telemetryComparison';
-import Button from '~/components/element/Button.vue';
-import Combobox from '~/components/form/Combobox.vue';
-import Select from '~/components/form/Select.vue';
+import UiButton from '~/components/ui/UiButton.vue';
+import UiCombobox from '~/components/ui/UiCombobox.vue';
+import UiFormField from '~/components/ui/UiFormField.vue';
+import UiSelectMenu from '~/components/ui/UiSelectMenu.vue';
 import {
   comparisonPath,
-  resetComparisonFormDraft,
+  versionSelectionLabel,
   type ComparisonFormRelocation,
 } from '~/composables/comparisonFormState';
 import { reportComparisonNavigation } from '~/composables/flowTelemetry';
@@ -37,6 +38,8 @@ const {
   retryMetadata,
   isError,
   isFetching,
+  isMetadataFetching,
+  searchResult,
   packageMetadata,
   packageOptions,
   toVersionOptions,
@@ -50,6 +53,9 @@ const {
   isSubmitting,
   relocation,
   relocationSequence,
+  selectPackage,
+  selectFrom,
+  selectTo,
 } = useComparisonForm();
 
 const router = useRouter();
@@ -57,6 +63,13 @@ const router = useRouter();
 const telemetry = import.meta.client ? useNuxtApp().$telemetry : undefined;
 
 const formElement = ref<HTMLFormElement | null>(null);
+
+const retryPackageSearch = () => {
+  // Explicit retry restores native input focus/opening; background results must not open the combobox.
+  formElement.value?.querySelector<HTMLInputElement>('#package-search')?.focus();
+
+  return retrySearch();
+};
 
 const versionSelectAnchor = ref<HTMLElement | null>(null);
 
@@ -157,7 +170,7 @@ const storeRelocation = ({ id, targetPath, source }: ComparisonSubmission) =>
 
 const completeSubmission = ({ id, targetPath }: ComparisonSubmission) =>
   Bool.match(router.currentRoute.value.path === targetPath, {
-    onTrue: () => resetComparisonFormDraft(draft.value),
+    onTrue: () => undefined,
     onFalse: () => clearRelocation(id),
   });
 
@@ -293,153 +306,135 @@ onBeforeUnmount(() => {
     role="search"
     aria-label="Search npm packages"
     class="comparison-form w-full"
-    :class="
-      variant === 'home'
-        ? 'flex flex-col items-center gap-3'
-        : 'grid min-w-0 grid-cols-1 items-end gap-x-3 gap-y-2 min-[901px]:grid-cols-[minmax(0,1.4fr)_minmax(0,1.6fr)_auto]'
-    "
     @submit.prevent="submit"
   >
     <div
-      :class="
-        variant === 'home'
-          ? 'min-w-0 w-full grid gap-3 lg:grid-cols-[minmax(0,1fr)_12rem_12rem] lg:items-start'
-          : 'contents'
-      "
+      class="grid min-w-0 grid-cols-2 gap-px rounded-xl border border-border bg-border lg:grid-cols-[minmax(0,2fr)_minmax(0,2fr)_auto]"
     >
-      <div class="min-w-0" :class="variant === 'home' ? '' : 'min-[901px]:col-start-1'">
-        <div class="space-y-2" :class="variant === 'header' ? 'space-y-1' : ''">
-          <label
-            for="package-search"
-            :class="
-              variant === 'header'
-                ? 'sr-only'
-                : 'block text-xs font-medium uppercase tracking-wide text-muted-foreground'
-            "
-          >
-            Package name
-          </label>
-          <Combobox
-            input-id="package-search"
-            input-aria-label="Search npm packages"
+      <UiFormField
+        id="package-search"
+        label="Package"
+        help="Instant search, start typing to search package. Minimum 2 characters."
+        inset
+        :size="variant === 'home' ? 'lg' : 'md'"
+        class="col-span-2 lg:col-span-1"
+        :error="
+          (isError
+            ? (rateLimitMessage(error) ?? 'Unable to search npm packages. Try again from package search.')
+            : metadataRateLimitMessage) ?? undefined
+        "
+        :ui="{
+          root: 'rounded-t-[15px] lg:rounded-tr-none lg:rounded-bl-[15px]',
+          help: 'sr-only',
+          error: 'bg-card px-3 py-2',
+        }"
+      >
+        <template #default="{ control }">
+          <UiCombobox
+            v-bind="control"
+            :model-value="draft.selectedPackage"
+            v-model:search-term="draft.searchTerm"
+            inset
             placeholder="Search packages"
             data-testid="package-search"
-            :options="packageOptions"
+            :items="packageOptions"
             :loading="isFetching"
+            :empty-text="searchResult && !isError ? 'No matching packages' : undefined"
             loading-text="Searching npm…"
-            :size="variant === 'home' ? 'lg' : 'default'"
-            :input-class="variant === 'header' ? 'pl-10' : undefined"
-            v-model="draft.selectedPackage"
-            v-model:search-term="draft.searchTerm"
-            @search="draft.selectedPackage = null"
+            :invalid="isError || !!metadataRateLimitMessage"
+            :size="variant === 'home' ? 'lg' : 'md'"
+            @update:model-value="selectPackage"
+            @search="selectPackage(null)"
           />
-        </div>
-        <p v-if="isError" class="mt-2 text-sm text-destructive" aria-live="polite">
-          {{ rateLimitMessage(error) ?? 'Unable to search npm packages. Try again from package search.' }}
+        </template>
+        <template #error>
           <button
-            v-if="rateLimitMessage(error)"
+            v-if="isError && rateLimitMessage(error)"
             type="button"
             class="underline underline-offset-4"
             :disabled="isFetching"
-            @click="retrySearch()"
+            @click="retryPackageSearch()"
           >
             Retry package search
           </button>
-        </p>
-        <p v-if="metadataRateLimitMessage" class="mt-2 text-sm text-destructive" aria-live="polite">
-          {{ metadataRateLimitMessage }}
-          <button type="button" class="underline underline-offset-4" @click="retryMetadata()">
-            Retry package versions
-          </button>
-        </p>
+          <template v-if="metadataRateLimitMessage">
+            <span v-if="isError">{{ metadataRateLimitMessage }}</span>
+            <button type="button" class="underline underline-offset-4" @click="retryMetadata()">
+              Retry package versions
+            </button>
+          </template>
+        </template>
+      </UiFormField>
+
+      <div ref="versionSelectAnchor" class="col-span-2 grid min-w-0 grid-cols-2 gap-px lg:col-span-1">
+        <UiFormField id="from-version" label="From version" inset :size="variant === 'home' ? 'lg' : 'md'">
+          <template #default="{ control }">
+            <UiSelectMenu
+              v-bind="control"
+              :model-value="draft.fromVersionSelection"
+              inset
+              data-testid="from-version"
+              aria-label="From version"
+              :anchor="versionSelectAnchor"
+              :title="selectedFromVersion ?? undefined"
+              :placeholder="versionPlaceholder"
+              :size="variant === 'home' ? 'lg' : 'md'"
+              :items="versionOptions"
+              :search="versionSearch"
+              :disabled="versionSelectDisabled"
+              :loading="isMetadataFetching"
+              loading-text="Loading versions…"
+              @update:model-value="selectFrom"
+            >
+              <template #value="{ value, item }">{{
+                item?.label ?? selectedFromVersion ?? versionSelectionLabel(value) ?? versionPlaceholder
+              }}</template>
+            </UiSelectMenu>
+          </template>
+        </UiFormField>
+
+        <UiFormField id="to-version" label="To version" inset :size="variant === 'home' ? 'lg' : 'md'">
+          <template #default="{ control }">
+            <UiSelectMenu
+              v-bind="control"
+              :model-value="draft.toVersionSelection"
+              inset
+              data-testid="to-version"
+              aria-label="To version"
+              :anchor="versionSelectAnchor"
+              :title="selectedToVersion ?? undefined"
+              :placeholder="versionPlaceholder"
+              :size="variant === 'home' ? 'lg' : 'md'"
+              :items="toVersionOptions"
+              :search="versionSearch"
+              :disabled="versionSelectDisabled"
+              :loading="isMetadataFetching"
+              loading-text="Loading versions…"
+              @update:model-value="selectTo"
+            >
+              <template #value="{ value, item }">{{
+                item?.label ?? selectedToVersion ?? versionSelectionLabel(value) ?? versionPlaceholder
+              }}</template>
+            </UiSelectMenu>
+          </template>
+        </UiFormField>
       </div>
 
       <div
-        ref="versionSelectAnchor"
-        :class="
-          variant === 'home'
-            ? 'grid gap-3 sm:grid-cols-2 lg:col-span-2'
-            : 'grid min-w-0 grid-cols-2 gap-2 min-[901px]:col-start-2'
-        "
+        class="col-span-2 flex items-center rounded-b-[15px] bg-card p-3 lg:col-span-1 lg:rounded-bl-none lg:rounded-r-[15px]"
       >
-        <div :class="variant === 'header' ? 'min-w-0 space-y-1' : 'space-y-2'">
-          <label
-            for="from-version"
-            :class="
-              variant === 'header'
-                ? 'sr-only'
-                : 'block text-xs font-medium uppercase tracking-wide text-muted-foreground'
-            "
-          >
-            From version
-          </label>
-          <Select
-            trigger-id="from-version"
-            data-testid="from-version"
-            aria-label="From version"
-            :anchor="versionSelectAnchor"
-            :placeholder="versionPlaceholder"
-            :size="variant === 'home' ? 'lg' : 'default'"
-            :options="versionOptions"
-            :search="versionSearch"
-            :model-value="draft.fromVersionSelection"
-            :disabled="versionSelectDisabled"
-            @update:model-value="draft.fromVersionSelection = $event"
-          />
-        </div>
-
-        <div :class="variant === 'header' ? 'min-w-0 space-y-1' : 'space-y-2'">
-          <label
-            for="to-version"
-            :class="
-              variant === 'header'
-                ? 'sr-only'
-                : 'block text-xs font-medium uppercase tracking-wide text-muted-foreground'
-            "
-          >
-            To version
-          </label>
-          <Select
-            trigger-id="to-version"
-            data-testid="to-version"
-            aria-label="To version"
-            :anchor="versionSelectAnchor"
-            :placeholder="versionPlaceholder"
-            :size="variant === 'home' ? 'lg' : 'default'"
-            :options="toVersionOptions"
-            :search="versionSearch"
-            :model-value="draft.toVersionSelection"
-            :disabled="versionSelectDisabled"
-            @update:model-value="draft.toVersionSelection = $event"
-          />
-        </div>
+        <UiButton
+          data-testid="compare"
+          type="submit"
+          :size="variant === 'home' ? 'lg' : 'md'"
+          class="w-full"
+          :disabled="!canCompare || isSubmitting"
+          :loading="isSubmitting"
+        >
+          Compare versions
+        </UiButton>
       </div>
-      <Button
-        v-if="variant === 'header'"
-        data-testid="compare"
-        type="submit"
-        size="sm"
-        class="h-10 w-full min-[901px]:col-start-3"
-        :disabled="!canCompare || isSubmitting"
-      >
-        Compare versions
-      </Button>
     </div>
-
-    <p v-if="variant === 'home'" class="w-full text-center text-sm text-faded-foreground" aria-live="polite">
-      Instant search, start typing to search package. Minimum 2 characters.
-    </p>
-
-    <Button
-      v-if="variant === 'home'"
-      data-testid="compare"
-      type="submit"
-      size="lg"
-      class="mt-8 h-14 w-full max-w-64"
-      :disabled="!canCompare || isSubmitting"
-    >
-      Compare versions
-    </Button>
   </form>
 </template>
 

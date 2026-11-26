@@ -3,29 +3,34 @@ import { computed } from 'vue';
 
 import type { DeclaredPackageVersion } from '#shared/comparison/comparison.defs';
 import RowViewport from '~/components/comparison/RowViewport.vue';
+import UiBadge from '~/components/ui/UiBadge.vue';
 
 import { dependencyRows } from './dependencyPresentation';
 
 const props = defineProps<{
   version: DeclaredPackageVersion;
   peers: boolean;
+  side: 'from' | 'to';
 }>();
 
 const entries = computed(() => dependencyRows(props.version, props.peers));
 </script>
 
 <template>
-  <div class="min-w-0 overflow-hidden rounded-[6px] border border-border bg-background">
+  <div class="min-w-0 overflow-hidden rounded-lg border border-border bg-card">
     <RowViewport
       :count="entries.length"
       rows=".dependency-row"
-      :label="`${version.version} ${peers ? 'peer dependencies' : 'dependencies'}`"
+      :label="`${side === 'from' ? 'From' : 'To'} version ${version.version} ${peers ? 'peer dependencies' : 'dependencies'}`"
     >
       <table class="w-full table-fixed border-collapse text-left text-xs leading-[1.6]">
-        <caption class="sticky top-0 z-10 border-b border-border bg-muted px-3 py-3 text-left">
+        <caption class="sticky top-0 z-10 border-b border-border bg-card px-3 py-3 text-left">
           <span class="flex flex-wrap items-baseline justify-between gap-2">
-            <span class="font-mono wrap-anywhere">{{ version.version }}</span>
-            <span class="text-foreground tabular-nums">
+            <span class="min-w-0 wrap-anywhere">
+              <span class="text-muted-foreground">{{ side === 'from' ? 'From version' : 'To version' }}</span>
+              <span class="ml-2 font-mono text-foreground">{{ version.version }}</span>
+            </span>
+            <span class="text-muted-foreground tabular-nums">
               {{ entries.length }} {{ entries.length === 1 ? 'dependency' : 'dependencies' }}
             </span>
           </span>
@@ -34,7 +39,7 @@ const entries = computed(() => dependencyRows(props.version, props.peers));
         <colgroup>
           <col class="w-2/5" />
           <col />
-          <col class="w-16" />
+          <col class="w-24" />
         </colgroup>
         <thead class="sr-only">
           <tr>
@@ -45,15 +50,10 @@ const entries = computed(() => dependencyRows(props.version, props.peers));
         </thead>
         <tbody>
           <tr v-for="entry in entries" :key="entry.name" class="dependency-row border-b border-border last:border-b-0">
-            <th scope="row" class="px-3 py-3 align-top font-normal wrap-anywhere">{{ entry.name }}</th>
-            <td class="px-3 py-3 align-top font-mono wrap-anywhere">{{ entry.range }}</td>
+            <th scope="row" class="px-3 py-3 align-top font-normal text-foreground wrap-anywhere">{{ entry.name }}</th>
+            <td class="px-3 py-3 align-top font-mono text-foreground wrap-anywhere">{{ entry.range }}</td>
             <td class="py-3 pr-3 align-top text-right">
-              <span
-                v-if="entry.optional"
-                class="inline-block rounded-xs bg-neutral-600 px-1.5 py-0.5 text-[10px] text-white"
-              >
-                Optional
-              </span>
+              <UiBadge v-if="entry.optional" class="whitespace-nowrap">Optional</UiBadge>
             </td>
           </tr>
           <tr v-if="entries.length === 0">

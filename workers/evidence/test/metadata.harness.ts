@@ -93,7 +93,7 @@ export async function openMetadataFixture(provider: V4FetchHandler, packageName 
     },
     async request(
       input: Pick<EvidenceRequest, 'packageName'> | EvidenceRequest = { packageName },
-      path: '/metadata' | '/measurements' = '/metadata',
+      path: '/metadata' | '/measurements' | '/publication-times' = '/metadata',
     ) {
       const namespace = await runtime.getDurableObjectNamespace('PACKAGE_EVIDENCE', 'metadata-test');
 

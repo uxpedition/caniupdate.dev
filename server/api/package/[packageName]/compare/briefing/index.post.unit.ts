@@ -286,6 +286,40 @@ describe('briefing submission endpoint', () => {
       expect(submit).not.toHaveBeenCalled();
     });
 
+    it('does not read stored results after an SSR deadline while evidence is still being collected', async () => {
+      vi.useFakeTimers();
+      const response = Promise.withResolvers<Response>();
+      objectFetch.mockReturnValue(response.promise);
+      const deadline = Date.now() + 100;
+
+      const request = readHandler(
+        eventFor('1.0.0', '2.0.0', 'minimist', undefined, {
+          'x-comparison-ssr-deadline': String(deadline),
+        }),
+      );
+
+      try {
+        await vi.advanceTimersByTimeAsync(100);
+        response.resolve(Response.json(evidence()));
+        await expect(request).rejects.toMatchObject({ statusCode: 408 });
+        expect(read).not.toHaveBeenCalled();
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it('preserves evidence failures even when the SSR deadline has expired', async () => {
+      objectFetch.mockRejectedValue(new Error('private evidence detail'));
+      await expect(
+        readHandler(
+          eventFor('1.0.0', '2.0.0', 'minimist', undefined, {
+            'x-comparison-ssr-deadline': '1',
+          }),
+        ),
+      ).rejects.toMatchObject({ statusCode: 503, statusMessage: 'Evidence service unavailable' });
+      expect(read).not.toHaveBeenCalled();
+    });
+
     it('keeps storage and evidence failures distinct from a miss', async () => {
       read.mockRejectedValue(Object.assign(new Error('private database detail'), { name: 'BriefingSubmissionError' }));
       await expect(readHandler(eventFor())).rejects.toMatchObject({

@@ -1,4 +1,4 @@
-import { Array as Arr, flow, Function as Fn, HashSet, Iterable, Match, Option, String as Str } from 'effect';
+import { Array as Arr, DateTime, flow, Function as Fn, HashSet, Match, Option, String as Str } from 'effect';
 
 import type { PackageBriefing } from '#shared/comparison/briefing/briefing.defs';
 import type { PackageDeclarationsResponse, PackageMeasurementsResponse } from '#shared/comparison/comparison.defs';
@@ -37,12 +37,6 @@ export interface BriefingReaders {
   briefing(): PackageBriefing | undefined;
 }
 
-type DetailGroups = [
-  { title: 'Dependencies & runtime'; rows: SummaryRow[] },
-  { title: 'Package surface'; rows: SummaryRow[] },
-  { title: 'Size & provenance'; rows: SummaryRow[] },
-];
-
 export function detailRows(
   declarations: PackageDeclarationsResponse,
   measurements: PackageMeasurementsResponse | undefined,
@@ -60,6 +54,19 @@ const declarationDescription = (declarations: PackageDeclarationsResponse) =>
 export const descriptionValue = flow(
   Option.fromUndefinedOr<PackageDeclarationsResponse | undefined>,
   Option.map(declarationDescription),
+  Option.getOrUndefined,
+);
+
+const publicationDateFormatter = new Intl.DateTimeFormat('en-GB', {
+  day: 'numeric',
+  month: 'short',
+  year: 'numeric',
+  timeZone: 'UTC',
+});
+
+export const publicationDateLabel = flow(
+  DateTime.make,
+  Option.map(DateTime.formatIntl(publicationDateFormatter)),
   Option.getOrUndefined,
 );
 
@@ -83,12 +90,6 @@ export const detailOverview = (rows: readonly SummaryRow[]) => ({
   gzip: Option.getOrUndefined(gzipOverview(rows)),
   advisories: Option.getOrUndefined(advisoryOverview(rows)),
 });
-
-export const detailGroups = (rows: readonly SummaryRow[]): DetailGroups => [
-  { title: 'Dependencies & runtime', rows: Arr.take(rows, 3) },
-  { title: 'Package surface', rows: Arr.fromIterable(Iterable.take(Iterable.drop(rows, 6), 2)) },
-  { title: 'Size & provenance', rows: Arr.drop(rows, 8) },
-];
 
 const hasInstallChanges = (value: PackageMeasurementsResponse) =>
   value.comparison.installImplementation.changedFiles.length > 0;

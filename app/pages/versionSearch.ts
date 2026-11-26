@@ -1,6 +1,6 @@
 import { Array, Number, Predicate, Schema, String, pipe } from 'effect';
 
-import type { SelectOption } from '~/components/form/select.defs';
+import type { SelectOption } from '~/components/ui/select.defs';
 
 const isNumericTerm = Schema.is(Schema.String.check(Schema.isPattern(/^[\d.]+$/)));
 

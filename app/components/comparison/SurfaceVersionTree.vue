@@ -15,13 +15,16 @@ const nodes = computed(() => surfaceVersionNodes(props.surface, props.side));
 </script>
 
 <template>
-  <div class="min-w-0 overflow-hidden rounded-[6px] border border-border bg-background" :data-surface-version="side">
+  <div class="min-w-0 overflow-hidden rounded-lg border border-border bg-card" :data-surface-version="side">
     <RowViewport :count="nodes.length" rows=".surface-path" :label="`Import paths for ${version.version}`">
-      <h3
-        class="sticky top-0 z-10 flex flex-wrap items-baseline justify-between gap-2 border-b border-border bg-muted px-3 py-3 text-xs leading-relaxed font-normal"
+      <h4
+        class="sticky top-0 z-10 flex flex-wrap items-baseline justify-between gap-2 border-b border-border bg-card px-3 py-3 text-xs leading-relaxed font-normal"
       >
-        <span class="font-mono">{{ version.version }}</span>
-        <span
+        <span class="min-w-0 wrap-anywhere">
+          <span class="text-muted-foreground">{{ side === 'from' ? 'From version' : 'To version' }}</span>
+          <span class="ml-2 font-mono text-foreground">{{ version.version }}</span>
+        </span>
+        <span class="text-muted-foreground tabular-nums"
           >{{
             version.exportCount === null
               ? 'Paths not listed'
@@ -30,7 +33,8 @@ const nodes = computed(() => surfaceVersionNodes(props.surface, props.side));
             · {{ version.patternCount }} {{ version.patternCount === 1 ? 'pattern' : 'patterns' }}</template
           ></span
         >
-      </h3>
+        <slot name="badges" />
+      </h4>
       <ul v-if="nodes.length" :aria-label="`Import paths for ${version.version}`">
         <li v-for="node in nodes" :key="node.entry.key" class="surface-path relative px-3 py-3 text-xs leading-relaxed">
           <span

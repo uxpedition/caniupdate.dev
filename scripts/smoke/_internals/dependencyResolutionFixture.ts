@@ -32,7 +32,10 @@ function createProviderFixture() {
 
     if (version !== undefined) return Response.json(manifest(name, version));
 
-    if (name === '@scope/child') metadataCalls += 1;
+    // Resolver caching counts abbreviated selection metadata, not the independent full publication index.
+    if (name === '@scope/child' && request.headers.get('accept') === 'application/vnd.npm.install-v1+json') {
+      metadataCalls += 1;
+    }
 
     if (unavailable) return new Response('private-provider-marker', { status: 429 });
 

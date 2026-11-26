@@ -3,8 +3,13 @@ import { ArrowUpRight } from '@lucide/vue';
 import { Number as Num, Predicate, String as Str } from 'effect';
 
 import type { PackageAdvisory, PackageVulnerabilities } from '#shared/comparison/evidence/osv.defs';
-import { advisorySummaryLabel, advisoryUrl } from '~/components/comparison/comparisonEvidencePresentation';
+import {
+  advisorySummaryLabel,
+  advisoryUrl,
+  hasAdvisoryMatches,
+} from '~/components/comparison/comparisonEvidencePresentation';
 import RowViewport from '~/components/comparison/RowViewport.vue';
+import UiBadge from '~/components/ui/UiBadge.vue';
 
 const isUnavailableAdvisory = (
   advisory: PackageAdvisory,
@@ -13,24 +18,28 @@ const isUnavailableAdvisory = (
 
 defineProps<{
   version: string;
+  side: 'from' | 'to';
   vulnerabilities: PackageVulnerabilities;
 }>();
 </script>
 
 <template>
-  <div class="min-w-0 overflow-hidden rounded-[6px] border border-border bg-background">
+  <div class="min-w-0 overflow-hidden rounded-lg border border-border bg-card">
     <RowViewport
       :count="vulnerabilities.advisories.length"
       rows=".advisory-row"
-      :label="`${version} security advisories`"
+      :label="`${side === 'from' ? 'From' : 'To'} version ${version} security advisories`"
     >
       <table class="w-full table-fixed border-collapse text-left text-xs leading-[1.6]">
-        <caption class="sticky top-0 z-10 border-b border-border bg-muted px-3 py-3 text-left">
+        <caption class="sticky top-0 z-10 border-b border-border bg-card px-3 py-3 text-left">
           <span class="flex flex-wrap items-baseline justify-between gap-2">
-            <span class="font-mono wrap-anywhere">{{ version }}</span>
-            <span class="text-foreground tabular-nums">
-              {{ Predicate.isNull(vulnerabilities.count) ? 'Count unavailable' : `${vulnerabilities.count} matched` }}
+            <span class="min-w-0 wrap-anywhere">
+              <span class="text-muted-foreground">{{ side === 'from' ? 'From' : 'To' }} version </span>
+              <span class="font-mono text-foreground">{{ version }}</span>
             </span>
+            <UiBadge :color="hasAdvisoryMatches(vulnerabilities.count) ? 'warning' : 'neutral'" class="tabular-nums">
+              {{ Predicate.isNull(vulnerabilities.count) ? 'Count unavailable' : `${vulnerabilities.count} matched` }}
+            </UiBadge>
           </span>
           <span class="mt-1 block text-muted-foreground">
             <template v-if="Str.Equivalence(vulnerabilities.status, 'available')">Coverage available</template>
@@ -57,7 +66,7 @@ defineProps<{
             :key="advisory.id"
             class="advisory-row border-b border-border last:border-b-0"
           >
-            <th scope="row" class="px-3 py-3 align-top font-normal wrap-anywhere">
+            <th scope="row" class="px-3 py-3 align-top font-normal wrap-anywhere text-warning">
               <a
                 :href="advisoryUrl(advisory.id)"
                 target="_blank"
@@ -69,7 +78,7 @@ defineProps<{
                 <span class="sr-only"> (OSV advisory, opens in a new tab)</span>
               </a>
             </th>
-            <td class="px-3 py-3 align-top wrap-anywhere">
+            <td class="px-3 py-3 align-top wrap-anywhere text-foreground">
               <template v-if="isUnavailableAdvisory(advisory)">Details unavailable</template>
               <template v-else>{{ advisorySummaryLabel(advisory.summary) }}</template>
             </td>

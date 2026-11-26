@@ -1,4 +1,4 @@
-import { Array as Arr, Equal, Match, Predicate, String as Str } from 'effect';
+import { Array as Arr, Equal, Match, Number as Num, Option, Predicate, String as Str } from 'effect';
 
 import type {
   AdvisoryComparison,
@@ -10,9 +10,12 @@ import type {
 const sides = ['from', 'to'] as const;
 
 const sideLabel = Match.type<(typeof sides)[number]>().pipe(
-  Match.when('from', () => 'Before'),
-  Match.orElse(() => 'After'),
+  Match.when('from', () => 'From'),
+  Match.orElse(() => 'To'),
 );
+
+export const hasAdvisoryMatches = (count: number | null | undefined) =>
+  Option.exists(Option.fromNullishOr(count), Num.isGreaterThan(0));
 
 const splitPackagePath = Str.split('/');
 
@@ -43,8 +46,8 @@ export const comparisonFactSources = (
   });
 
 type AvailableAdvisoryGroups = [
-  { kind: 'previous'; label: 'only in previous'; entries: AdvisoryGroup[] },
-  { kind: 'new'; label: 'only in new'; entries: AdvisoryGroup[] },
+  { kind: 'previous'; label: 'only in From'; entries: AdvisoryGroup[] },
+  { kind: 'new'; label: 'only in To'; entries: AdvisoryGroup[] },
   { kind: 'both'; label: 'present in both'; entries: AdvisoryGroup[] },
 ];
 
@@ -58,8 +61,8 @@ export const advisoryChangeGroups = Match.type<AdvisoryComparison>().pipe(
     { status: 'available' },
     (comparison) =>
       [
-        { kind: 'previous', label: 'only in previous', entries: comparison.fromOnly },
-        { kind: 'new', label: 'only in new', entries: comparison.toOnly },
+        { kind: 'previous', label: 'only in From', entries: comparison.fromOnly },
+        { kind: 'new', label: 'only in To', entries: comparison.toOnly },
         { kind: 'both', label: 'present in both', entries: comparison.both },
       ] satisfies AvailableAdvisoryGroups,
   ),
@@ -97,7 +100,7 @@ export const advisorySummaryLabel = Match.type<string | null | undefined>().pipe
 export const uncertainAdvisoryLabel = Match.type<AdvisoryGroup>().pipe(
   Match.when(
     ({ from }) => Arr.isReadonlyArrayNonEmpty(from),
-    () => 'Matched in previous · exclusivity unconfirmed',
+    () => 'Matched in From · exclusivity unconfirmed',
   ),
-  Match.orElse(() => 'Matched in new · exclusivity unconfirmed'),
+  Match.orElse(() => 'Matched in To · exclusivity unconfirmed'),
 );

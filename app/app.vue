@@ -20,18 +20,12 @@ useSeoMeta({ ogUrl: canonicalUrl });
 
 const route = useRoute();
 
-const homepageHeroEntry = useState('homepage-hero-entry', () => 0);
-
 const comparisonEntry = useState('comparison-entry', () => 0);
 
 // Vue owns path-only tracking and watcher scheduling; update each ref before reading the next route field.
 watch(
   () => route.path,
   (path, previousPath) => {
-    if (String.Equivalence(path, '/') && !String.Equivalence(previousPath, '/')) {
-      homepageHeroEntry.value = Number.increment(homepageHeroEntry.value);
-    }
-
     if (isComparisonPage(route.name) && !String.Equivalence(path, previousPath)) {
       comparisonEntry.value = Number.increment(comparisonEntry.value);
     }

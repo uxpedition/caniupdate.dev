@@ -5,21 +5,20 @@ import { useRouter, useState } from '#imports';
 import { createSemverAtLeastPredicate } from '#shared/comparison/package/compareSemver';
 import type { ParsedPackageMetadata } from '#shared/comparison/package/package.defs';
 import { rateLimitMessage } from '#shared/request/rateLimit.defs';
-import type { ComboboxOption } from '~/components/form/Combobox.vue';
-import type { SelectOption, SelectSearch } from '~/components/form/select.defs';
+import type { SelectOption, SelectSearch } from '~/components/ui/select.defs';
+import type { UiComboboxItem } from '~/components/ui/UiCombobox.vue';
 import { usePackageMetadataQuery } from '~/composables/usePackageMetadataQuery';
 import { usePackageSearchQuery } from '~/composables/usePackageSearchQuery';
 import { filterVersionOptions } from '~/pages/versionSearch';
 
 import {
+  TAG_OPTION_PREFIX,
+  VERSION_OPTION_PREFIX,
   emptyComparisonFormDraft,
   type ComparisonFormDraft,
   type ComparisonFormRelocation,
 } from './comparisonFormState';
-
-const TAG_OPTION_PREFIX = 'tag:';
-
-const VERSION_OPTION_PREFIX = 'version:';
+import { useComparisonFormPrefill } from './useComparisonFormPrefill';
 
 const startsWithVersionPrefix = String.startsWith(VERSION_OPTION_PREFIX);
 
@@ -130,13 +129,6 @@ const useComparisonDraft = () => {
     (path) => clearRelocationForPath(targetsAnotherPath(path)),
     { immediate: true },
   );
-  watch(
-    () => draft.value.selectedPackage,
-    () => {
-      draft.value.fromVersionSelection = null;
-      draft.value.toVersionSelection = null;
-    },
-  );
 
   return { draft, isSubmitting, relocation, relocationSequence };
 };
@@ -150,7 +142,7 @@ const usePackageSearchOptions = (draft: Ref<ComparisonFormDraft>) => {
     refetch: retrySearch,
   } = usePackageSearchQuery(() => draft.value.searchTerm);
 
-  const packageOptions = computed<readonly ComboboxOption[]>(() =>
+  const packageOptions = computed<readonly UiComboboxItem[]>(() =>
     Array.map(searchResult.value?.data ?? [], ({ name, version, description }) => {
       if (description === undefined) {
         return { value: name, label: name, meta: version };
@@ -235,22 +227,12 @@ const useVersionSelection = (draft: Ref<ComparisonFormDraft>, versionCatalog: Co
     ]),
   );
 
-  const isInvalidTarget = Predicate.and(
-    (current: Ref<ComparisonFormDraft>) => Predicate.isNotNull(current.value.toVersionSelection),
-    (current) => !Array.some(toVersionOptions.value, (option) => option.value === current.value.toVersionSelection),
-  );
-
-  watch(selectedFromVersion, () => {
-    if (isInvalidTarget(draft)) {
-      // Vue owns the reactive draft; its synchronous watcher applies only the invalid-target decision.
-      draft.value.toVersionSelection = null;
-    }
-  });
-
   return { versionOptions, toVersionOptions, selectedFromVersion, selectedToVersion, canCompare };
 };
 
 const setDefaultTargetVersion = (draft: Ref<ComparisonFormDraft>, metadata: ParsedPackageMetadata | undefined) => {
+  if (Predicate.isNotNull(draft.value.toVersionSelection)) return;
+
   const target = Option.fromUndefinedOr(metadata).pipe(
     Option.filter((value) => value.name === draft.value.selectedPackage),
     Option.flatMap((value) =>
@@ -277,14 +259,51 @@ const useDefaultTargetVersion = (
   watch(packageMetadata, (metadata) => setDefaultTargetVersion(draft, metadata));
 };
 
+const useComparisonDraftEditing = (
+  draft: Ref<ComparisonFormDraft>,
+  toVersionOptions: ComputedRef<readonly SelectOption[]>,
+  markEdited: () => void,
+) => {
+  // Explicit user events own invalidation. Incoming route/metadata props never impersonate edits.
+  const selectPackage = (value: string | null) => {
+    markEdited();
+
+    if (value !== draft.value.selectedPackage) {
+      draft.value.fromVersionSelection = null;
+      draft.value.toVersionSelection = null;
+    }
+
+    draft.value.selectedPackage = value;
+  };
+
+  const selectFrom = (value: string | null) => {
+    markEdited();
+    draft.value.fromVersionSelection = value;
+    const target = draft.value.toVersionSelection;
+
+    if (Predicate.isNotNull(target) && !Array.some(toVersionOptions.value, (option) => option.value === target)) {
+      draft.value.toVersionSelection = null;
+    }
+  };
+
+  const selectTo = (value: string | null) => {
+    markEdited();
+    draft.value.toVersionSelection = value;
+  };
+
+  return { selectPackage, selectFrom, selectTo };
+};
+
 export const useComparisonForm = () => {
   const state = useComparisonDraft();
   const search = usePackageSearchOptions(state.draft);
   const metadata = usePackageVersionMetadata(state.draft);
   const { versionCatalog, ...packageVersions } = metadata;
   const selection = useVersionSelection(state.draft, versionCatalog);
+  const markEdited = useComparisonFormPrefill(state.draft);
+  const editing = useComparisonDraftEditing(state.draft, selection.toVersionOptions, markEdited);
 
   useDefaultTargetVersion(state.draft, metadata.packageMetadata);
 
-  return { ...state, ...search, ...packageVersions, ...selection, versionSearch };
+  return { ...state, ...search, ...packageVersions, ...selection, ...editing, versionSearch };
 };

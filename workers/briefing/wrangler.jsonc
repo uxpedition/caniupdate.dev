@@ -33,7 +33,7 @@
   ],
   // A comma-separated list of exact Origins: the local launcher overrides it with every hostname the page is served on
   // (the loopback aliases and this machine's interface addresses), and an unset or empty list refuses every upgrade.
-  "vars": { "BRIEFING_PUBLIC_URL": "ws://localhost:8791", "BRIEFING_ALLOWED_ORIGIN": "http://localhost:5173" },
+  "vars": { "BRIEFING_PUBLIC_URL": "ws://localhost:5403", "BRIEFING_ALLOWED_ORIGIN": "http://localhost:5401" },
   // The default environment is local-only and uses placeholder IDs. Remote environments repeat every
   // non-inheritable binding; production public routing is reached only by the protected release pipeline.
   "env": {

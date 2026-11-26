@@ -1,11 +1,12 @@
 import { useQuery, useQueryClient } from '@tanstack/vue-query';
-import { Boolean, flow, Option, Predicate } from 'effect';
+import { Boolean, flow, Match, Option, Predicate } from 'effect';
 import { constFalse } from 'effect/Function';
 import type { $Fetch, H3Event$Fetch } from 'nitropack/types';
-import { computed, ref, toValue, type ComputedRef, type MaybeRefOrGetter } from 'vue';
+import { computed, onMounted, ref, toValue, type ComputedRef, type MaybeRefOrGetter } from 'vue';
 
 import { useNuxtApp, useRequestEvent, useRequestFetch } from '#imports';
 import type { PackageDeclarationsResponse, PackageMeasurementsResponse } from '#shared/comparison/comparison.defs';
+import { isExactRelease } from '#shared/comparison/package/publicationTimes.defs';
 import { rateLimitMessage } from '#shared/request/rateLimit.defs';
 import type { TraceContext } from '#shared/telemetry/traceContext.defs';
 import { prefetchComparisonForSsr, prefetchPageDeclarations } from '~/composables/comparisonPagePrefetch';
@@ -13,6 +14,7 @@ import { comparisonTierTelemetry } from '~/composables/comparisonPageTelemetry';
 import type { ComparisonTierTelemetry } from '~/composables/comparisonPageTelemetry';
 import { packageComparisonQueryOptions } from '~/composables/packageComparisonQueryOptions';
 import { packageMeasurementsQueryOptions } from '~/composables/packageMeasurementsQueryOptions';
+import { packagePublicationTimesQueryOptions } from '~/composables/packagePublicationTimesQueryOptions';
 import { useComparisonBriefing } from '~/composables/useComparisonBriefing';
 import { useComparisonIdentity } from '~/composables/useComparisonIdentity';
 import { useComparisonRoute } from '~/composables/useComparisonRoute';
@@ -138,6 +140,70 @@ const useComparisonDeclarationsQuery = (
   };
 };
 
+const publicationStateFor = Match.type<{
+  ready: boolean;
+  declarationsPending: boolean;
+  exact: boolean;
+  fetching: boolean;
+  hasData: boolean;
+}>().pipe(
+  Match.when({ ready: false }, () => 'idle' as const),
+  Match.when({ declarationsPending: true }, () => 'loading' as const),
+  Match.when({ exact: false }, () => 'unavailable' as const),
+  Match.when({ hasData: true }, () => 'ready' as const),
+  Match.when({ fetching: true }, () => 'loading' as const),
+  Match.orElse(() => 'unavailable' as const),
+);
+
+interface PublicationDeclarations {
+  readonly resolvedFrom: ComputedRef<string>;
+  readonly resolvedTo: ComputedRef<string>;
+  readonly declarationState: {
+    readonly isDeclarationsPending: ComputedRef<boolean>;
+  };
+}
+
+const useComparisonPublicationQuery = (
+  requestFetch: NuxtRequestFetch,
+  packageName: MaybeRefOrGetter<string>,
+  declarations: PublicationDeclarations,
+) => {
+  // Vue lifecycle and observer registration stay synchronous, before the page's first await.
+  const ready = ref(false);
+
+  onMounted(() => {
+    ready.value = true;
+  });
+
+  const query = useQuery(
+    packagePublicationTimesQueryOptions(
+      requestFetch,
+      packageName,
+      declarations.resolvedFrom,
+      declarations.resolvedTo,
+      ready,
+    ),
+  );
+
+  const state = computed(() =>
+    publicationStateFor({
+      ready: ready.value,
+      declarationsPending: declarations.declarationState.isDeclarationsPending.value,
+      exact: Boolean.and(
+        isExactRelease(declarations.resolvedFrom.value),
+        isExactRelease(declarations.resolvedTo.value),
+      ),
+      fetching: query.isFetching.value,
+      hasData: Predicate.isNotUndefined(query.data.value),
+    }),
+  );
+
+  return {
+    publicationTimes: query.data,
+    publicationState: state,
+  };
+};
+
 /** Create every reactive query synchronously before the page composable awaits server work. */
 const useComparisonPageQueries = (
   requestFetch: NuxtRequestFetch,
@@ -151,6 +217,8 @@ const useComparisonPageQueries = (
   const tierTelemetry = comparisonTierTelemetry(runtime, pageTraceContext);
 
   const declarations = useComparisonDeclarationsQuery(requestFetch, packageName, fromVersion, toVersion, tierTelemetry);
+
+  const publication = useComparisonPublicationQuery(requestFetch, packageName, declarations);
 
   const measurements = useComparisonMeasurementsQuery(
     requestFetch,
@@ -172,6 +240,7 @@ const useComparisonPageQueries = (
     measurements: measurements.state,
     markServerMeasurementsPrefetched: measurements.markServerPrefetched,
     briefing,
+    publication,
     markServerBriefingSeeded,
   };
 };
@@ -221,6 +290,7 @@ export const useComparisonPage = async (pageTraceContext?: TraceContext) => {
     displayToVersion: displayVersion(queries.declarations, declaredTo, toVersion),
     ...queries.declarationState,
     ...queries.measurements,
+    ...queries.publication,
     ...queries.briefing,
   };
 };

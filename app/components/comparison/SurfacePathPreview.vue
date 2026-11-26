@@ -142,7 +142,7 @@ onBeforeUnmount(cancelClose);
         :side-offset="8"
         :collision-padding="12"
         :aria-label="`Loading details for ${entry.path} in ${version}`"
-        class="z-50 max-h-[min(640px,var(--reka-popover-content-available-height))] w-[min(420px,calc(100vw-24px))] overflow-auto rounded-md border border-border bg-background p-4 font-body text-xs leading-relaxed text-foreground shadow-lg"
+        class="z-50 max-h-[min(640px,var(--reka-popover-content-available-height))] w-[min(420px,calc(100vw-24px))] overflow-auto rounded-lg border border-border bg-popover p-4 font-body text-xs leading-relaxed text-popover-foreground shadow-lg"
         @open-auto-focus.prevent
         @close-auto-focus.prevent
         @escape-key-down="closePreview"
@@ -160,7 +160,7 @@ onBeforeUnmount(cancelClose);
             class="shrink-0 rounded p-1 hover:bg-muted focus-visible:outline-2 focus-visible:outline-ring"
             @click="closePreview"
           >
-            <X :size="14" />
+            <X :size="14" aria-hidden="true" />
           </button>
         </div>
         <p v-if="isPattern(entry.kind)" class="mb-3 text-muted-foreground">

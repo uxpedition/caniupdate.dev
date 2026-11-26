@@ -13,15 +13,15 @@ nub ci
 nub run dev
 ```
 
-Open `http://localhost:5173`. Local contribution needs no Cloudflare account, deployment token, or paid AI provider.
+Open `http://localhost:5401`. Local contribution needs no Cloudflare account, deployment token, or paid AI provider.
 
 The hosted stage is optional. Contributors can submit locally verified changes without deploying an instance. Maintainers can deploy a reviewed revision to the official integration stage.
 
-**Local development is reachable by other devices on connected networks.** The launcher exposes the frontend and briefing socket on all network interfaces; it is not an authenticated private service. For Tailscale, use this machine's Tailscale address on port `5173`.
+**Local development is reachable by other devices on connected networks.** The launcher exposes the frontend and briefing socket on all network interfaces; it is not an authenticated private service. For Tailscale, use this machine's Tailscale address on port `5401`.
 
 ## Zed Vue tooling
 
-`@vue/language-server`, `@vue/typescript-plugin`, and `vue-tsc` are pinned to 3.3.11. Zed's managed Vue extension currently installs 3.3.12. Its TypeScript plugin reports a false `TS2322` (`… is not assignable to type 'never'`) for the generic Reka Combobox update handler in `Combobox.vue` and `Select.vue`.
+`@vue/language-server`, `@vue/typescript-plugin`, and `vue-tsc` are pinned to 3.3.11. Zed's managed Vue extension currently installs 3.3.12. Its TypeScript plugin reports a false `TS2322` (`… is not assignable to type 'never'`) for the generic Reka Combobox update handler in `UiCombobox.vue` and `UiSelectMenu.vue`.
 
 `.zed/settings.json` starts the project-local Vue server through Nub. It points vtsls at the local plugin through `/proc/self/cwd`, which resolves to the Zed remote workspace root on Linux. After `nub ci`, restart both `vue-language-server` and `vtsls` to load the locked versions.
 
@@ -38,11 +38,11 @@ Keep `vue-tsc` aligned with the language-tools release used by the editor workar
 
 | Runtime         | Default port | Responsibility                                                    |
 | --------------- | ------------ | ----------------------------------------------------------------- |
-| Frontend        | `5173`       | Nuxt HMR, comparison APIs, private briefing submission            |
-| Evidence Worker | `8790`       | Package evidence Durable Objects                                  |
-| Briefing Worker | `8791`       | D1, briefing job Durable Objects, Queue, read-only browser socket |
+| Frontend        | `5401`       | Nuxt HMR, comparison APIs, private briefing submission            |
+| Evidence Worker | `5402`       | Package evidence Durable Objects                                  |
+| Briefing Worker | `5403`       | D1, briefing job Durable Objects, Queue, read-only browser socket |
 
-Inspector ports are `9230`, `9231`, and `9232`. The browser connects to both the frontend and the briefing socket. The launcher configures socket origins for local network addresses. The frontend replaces advertised loopback socket hosts with the host used by the requesting device.
+Inspector ports are `5404` and `5405` for the Workers, plus `5406` for the built frontend. The browser connects to both the frontend and the briefing socket. The launcher configures socket origins for local network addresses. The frontend replaces advertised loopback socket hosts with the host used by the requesting device.
 
 Local data lives under `.wrangler/state` by default. A `launcher.lock` prevents `dev`, `dev:built`, and manual migrations from using the same state at once. Each Wrangler session has its own subdirectory: `evidence/v3`, `briefing/v3`, or `frontend/v3`.
 
@@ -123,7 +123,7 @@ Stop a launcher that owns `.wrangler/state` before starting another. Stop the bu
 
 ```bash
 nub run build
-NUXT_PUBLIC_SITE_URL=http://localhost:5173 nub run dev:built
+NUXT_PUBLIC_SITE_URL=http://localhost:5401 nub run dev:built
 ```
 
 `build` needs no site origin and does not embed one. Nuxt validates an origin if supplied. Wrangler then dry-runs all three Workers without deploying, writing the exact deployment bundles to:
@@ -140,7 +140,8 @@ Pages use buffered SSR so title and canonical tags are literal HTML for both bro
 [Nuxt SSR streaming](https://nuxt.com/docs/4.x/guide/going-further/experimental-features#ssrstreaming) while sharing
 edge-cached HTML between user agents. Streaming can deliver page metadata only as JavaScript patches. Nuxt's crawler
 exclusion applies at the origin, not when a crawler receives a browser-warmed cache entry. Buffering waits for the
-declarations prefetch on a cold comparison request; browser revalidation and edge TTLs remain unchanged.
+declarations prefetch on a cold comparison request. Optional notes and measurements share a further 100 ms budget,
+then continue through independent browser queries. Browser revalidation and edge TTLs remain unchanged.
 
 For a frontend-only missing-route and protection check, run `nub run smoke:routes:built` after building. It loads the deployable frontend bundle in local Miniflare/workerd. It checks unknown-route `404` responses, existing pages and health, invalid comparison input, exhausted-limit `429` responses, and missing-binding `503` responses. Both HTML and JSON request preferences receive Nitro's sanitized JSON errors. This check needs no credentials, backend Workers, migrations, saved state, or provider calls.
 
@@ -161,7 +162,9 @@ not provider-cache reuse inside the evidence Worker; the existing evidence tests
 
 For browser recovery, install the pinned Playwright browsers with `nub exec playwright install --with-deps chromium firefox`, then run `nub run smoke:comparison:built --browsers`. Each browser receives an initial `503`, recovers declarations without changing the comparison URL, and reloads successfully with `200`. Missing backend bindings deliberately keep measurements and AI notes unavailable. For manual inspection, `nub run smoke:comparison:built --serve` serves the same fixtures on loopback port `5273`; open `/recovery-fixture/1.0.0...2.0.0` once for the initial failure and client recovery.
 
-The browser option also checks hydrated measurement facts and home/Back navigation in Chromium and Firefox.
+The browser option also checks hydrated measurement facts, the homepage entrance, form movement in both
+directions, browser Back/Forward, and reduced motion in Chromium and Firefox. The server check holds optional
+evidence behind a fixture gate to prove declaration HTML arrives before those providers finish.
 It writes screenshots to an operating-system temporary directory and prints their paths.
 
 The comparison smoke also checks dependency resolution with the real frontend and evidence Workers and fixed registry fixtures. It verifies non-cacheable redirects to the lowest matching published releases, shared metadata reuse, no-match responses, and recovery from temporary metadata failures. With `--browsers`, Chromium and Firefox open the changed-dependency popover, check that hovering makes no dependency metadata request, and follow copied links in a new tab and links activated with the keyboard.
@@ -387,7 +390,7 @@ For comparison URL changes, check exact releases, tags, ranges, scoped packages,
 
 The homepage footer reaches the bottom of the viewport when content fits. Shorter or narrower screens scroll naturally. When changing the layout, check both cases and footer wrapping; do not assume a fixed footer height.
 
-After a successful comparison, the shared form moves from the homepage to the navigation header and resets for another search. On compact screens it wraps to a second header row. In-app home links and browser Back animate it home; Forward animates it into the header again.
+After a successful comparison, the shared form moves from the homepage to the site header and keeps the selected package and releases. Real comparison transitions prefill it, including cached Back/Forward navigation. Editing that draft does not relabel the displayed facts. On compact screens the form wraps below the wordmark. Home links and browser history keep the existing relocation and reduced-motion behavior.
 
 Form option and selection calculations use synchronous Effect data utilities. Distribution tags keep their own-key order,
 followed by releases in metadata order, including duplicates and semver ties. Tags and releases use separate
@@ -395,19 +398,21 @@ selection identities. The target defaults to `latest` when that tag is present, 
 release; it does not independently choose the highest release. Missing metadata, a different package, or no
 default candidate leaves the current target alone.
 
-After hydration, check package search and selection, package changes, and form reset in Chromium and Firefox.
-Use a fixture whose `latest` tag is below the highest release. Check that the target list includes the selected
-minimum release and equal-precedence releases, excludes older releases, and separates surviving tags from
-releases. Raising the minimum clears a target that no longer appears. With no source selection, the target
-uses the original list. Target invalidation watches only the resolved source version. A metadata refresh
-that leaves that version unchanged does not add a target reset. Vue Query still owns metadata,
-and the shared draft still owns selections.
+After hydration, check search, selection, prefill and explicit edits in Chromium and Firefox. Use a fixture whose
+`latest` tag is below the highest release. The To list includes the From release and equal-precedence releases,
+excludes older releases and separates surviving tags from releases. Only an explicit From edit clears an
+ineligible To selection. Incoming route seeds and metadata updates are not edits and do not reset a non-null
+selection. Reverse routes retain their controlled To value without widening new choices. Exercise equal releases
+and tag/release aliases, delayed metadata, explicit retries, cancelled navigation and Back/Forward. Vue Query owns
+metadata; the shared draft owns selections.
 
 Version controls are disabled while metadata is fetching, absent, or has no options. Their placeholder shows
 “Loading…” before considering a metadata error, then “Unavailable” for an error, otherwise “—”.
 Retained options remain usable after a failed refresh. Missing selection keys resolve to no version;
 declared empty version strings remain present. Compare requires only a non-null package and two resolved
 versions, so selecting the same release on both sides remains eligible.
+
+Publication dates load independently in the browser from exact declaration-resolved releases. They use npm's publication timestamps, not package `modified`, retrieval or advisory dates. The full registry response is limited to 8 MiB and ten seconds; an omitted timestamp or exceeded limit leaves a date unavailable without blocking facts. Check pending, one missing side, malformed or unavailable responses, reopening after failure, and late responses after navigation. SSR makes no date request. See [the owning evidence contract](../evidence.md#npm-publication-dates).
 
 Version-picker search is synchronous. It trims the search term and ignores case in labels and descriptions.
 Numeric searches use the numeric segments of each field, including prerelease numbers. Results put prefixes
@@ -421,15 +426,13 @@ On comparison-page entry, the navigation header and footer use the content's 180
 
 The unpacked package size, estimated minified bundle, estimated gzip bundle, and published tarball rows do not expand. They show values and comparison notes inline, with definitions available from their info controls. The tarball row shows file counts and inspection coverage. Check that measurement loading, unavailable values, and incomplete estimates remain visible without a detail panel.
 
-Expanded dependency and peer dependency sections show one table per version, side by side on wide screens and stacked on compact screens. Each header shows the package version and dependency count. Rows show package names, declared version ranges, and an “Optional” badge where applicable. Check both sections with optional entries and empty declarations when changing these tables.
+Expanded dependency and peer dependency sections show one table per version, side by side on wide screens and stacked on compact screens. Each header shows the package version and dependency count. Rows show package names, declared version ranges, and an “Optional” badge where applicable. Keep the badge on one line. Check both sections with optional entries and empty declarations when changing these tables.
 
 The expanded security advisories section uses the same two-table layout and six-row scrolling limit. Each version's table lists matched advisory IDs linked to their OSV records, with summaries where available. Headers show counts and coverage. Missing details retain the advisory link; partial or unavailable coverage must not look like a complete list with no matches.
 
-Above the advisory tables, a summary counts matches “only in previous,” “only in new,” and “present in both” when coverage is complete. Nonzero counts open popovers with links to the matching OSV records. Hover, click, tap, or use Enter to open them; Escape closes them. Lists scroll after six entries. Counts reuse the comparison's alias groups, so records describing the same issue count once. With incomplete coverage, one-sided matches appear as “unconfirmed,” not as proven differences. Confirmed shared matches remain available, but their list may be incomplete; an empty shared list says “No shared matches confirmed.”
+Above the advisory tables, a summary counts matches exclusive to each release and confirmed shared matches when coverage is complete. Exclusive counts name the relevant version. Nonzero counts open popovers with links to matching OSV records. Hover, click, tap or use Enter to open them; Escape closes them. Lists scroll after six entries. Counts reuse the comparison's alias groups, so records describing the same issue count once. With incomplete coverage, one-sided matches appear as unconfirmed, not as proven differences. Confirmed shared matches remain available, but their list may be incomplete; an empty shared list says that no shared matches were confirmed.
 
-Above each dependency table pair, a padded summary bar with a muted background counts updated, removed, and added dependencies separately. Updates include changes to a declared version range or optional status. The tables themselves have no shared background or outer padding.
-
-Expanded blocks with background colors use the same 6 px corner radius as the AI notes and dependency tables. This includes the dependency changes bar.
+Dependency summaries keep updated, removed and added declarations separate, including changes to a range or optional status. Version tables use framed surfaces and visible From/To headers. Reuse the semantic surface, border and badge recipes described in the [design standards](../design-system.md), rather than adding a second palette.
 
 Hover over, click, tap, or focus and press Enter on a nonzero updated count to see each dependency and
 its old and new declared ranges. Each dependency appears on its own line. The panel supports keyboard
@@ -441,7 +444,7 @@ inventing a comparison. These remain ordinary links, including when copied or op
 
 Removed and added counts open separate panels. Removed entries show the old declared range; added entries show the new range. Zero counts are plain text and do not open a panel.
 
-Dependency and advisory summaries share the generic [`HoverPopover`](../../../app/components/element/HoverPopover.vue) interaction. Callers own their labels, content, and which group is open. Hover panels close after 150 ms outside both the count and panel; moving into the panel keeps links clickable. Touch does not open a hover panel. Click, tap, and keyboard-opened panels remain open when the pointer leaves. Focusing content also keeps it open. Escape returns focus to the count; clicking or tapping outside dismisses the panel. Opening another count replaces the open panel within that summary. Verify these interactions in Chromium and Firefox, including touch at 320 px and 390 px.
+Dependency and advisory summaries share [`UiPopover`](../../../app/components/ui/UiPopover.vue). Callers own labels, content and the open group. Hover panels close after 150 ms outside both trigger and panel; pointer travel into the panel keeps links usable. The first click on a hover-open trigger pins it open. Touch never starts a hover timer. Click, tap and keyboard-opened panels remain open when the pointer leaves; focusing content also keeps them open. Escape returns focus to the trigger; outside interaction dismisses the panel. Opening another count replaces the open panel within that summary. Check both browsers at 320 and 390 px as well as desktop widths.
 
 Tables and hover-panel lists show at most six dependency entries before scrolling. Table version headers remain visible while scrolling. The limit uses rendered row heights so wrapped names and version ranges do not cut a row in half. Longer lists can also be focused and scrolled by keyboard.
 
@@ -461,11 +464,11 @@ On touch devices, tap a path, then swipe inside its preview. The preview must re
 
 Check accordion toggling, format badges, summary counts, and help popovers in Chromium and Firefox, including narrow screens. **Package details** starts closed and contains a compact version comparison of JavaScript fields and type entries. Compiler-version mappings have their own disclosure. Verify these disclosures by keyboard. Citation links to loading or types open both the exports accordion and package details. Examples must stay metadata-based: do not infer unsupported loading styles from `type` alone, expand wildcard patterns into invented files, or treat missing declarations as missing functionality.
 
-When changing this interface, exercise submission, reset, Back/Forward, fragment links, compact layouts, and reduced motion.
+When changing this interface, exercise submission, retained draft edits, Back/Forward, direct and repeated citation fragments, compact layouts and reduced motion. Check both appearances at 320/390/768/1024/1440 px, a short viewport and increased text size. Use complete, loading, partial and long fixture pages; inspect the real overlays and scrollable evidence, not isolated samples. See the [design standards](../design-system.md).
 
 Comparison-route recognition uses an Effect Schema shape check: `packageName` and `versionPair` must be strings; unrelated params are allowed. The route composable handles each separately. A missing or non-string value becomes `''` without discarding the other valid param.
 
-`Combobox` leaves placeholder and accessible input-label copy to its caller; `ComparisonForm` supplies “Search packages” and “Search npm packages” for package search.
+[`UiCombobox`](../../../app/components/ui/UiCombobox.vue) leaves placeholder and input-label copy to its caller. ComparisonForm supplies the visible Package label and the Search packages placeholder.
 
 ### Exercise the asynchronous briefing without paid inference
 
@@ -581,7 +584,7 @@ Browser export may be lost when a page closes or a request is interrupted. Grafa
 | -------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------- |
 | Launcher reports state already in use  | Stop the owning `dev` or `dev:built` process. Use a separate persistence root only for an intentionally independent session.                |
 | Briefing refuses a cold request        | Confirm briefing Worker settings, D1 schema, and private service binding. A stored result can still be available without provider settings. |
-| Browser cannot follow a queued job     | Check socket reachability on `8791`, advertised host, and the exact browser Origin.                                                         |
+| Browser cannot follow a queued job     | Check socket reachability on `5403`, advertised host, and the exact browser Origin.                                                         |
 | Built page has the wrong canonical URL | Set the correct `NUXT_PUBLIC_SITE_URL` for the next built dev start or frontend Worker deployment; rebuilding is not required.              |
 | API works but browser controls do not  | Inspect browser errors and exercise search, navigation, and direct reload. API checks do not establish hydration.                           |
 

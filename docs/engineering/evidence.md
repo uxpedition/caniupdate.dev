@@ -1,6 +1,6 @@
 # Evidence collection and storage
 
-This guide explains how the server collects package evidence and stores it for reuse. Evidence includes package metadata, archive contents, advisories, size estimates, and release notes.
+This guide explains how the server collects package evidence and stores it for reuse. Evidence includes package metadata, release publication dates, archive contents, advisories, size estimates, and release notes.
 
 The [architecture overview](overview.md) explains the wider system and request sequence. The [briefing guide](briefing.md) explains job submission and AI generation. See [meaning and limitations](../product/meaning-and-limitations.md) for what results do—and do not—mean.
 
@@ -8,9 +8,9 @@ The [architecture overview](overview.md) explains the wider system and request s
 
 A **Durable Object** is a Cloudflare service with its own stored state. The server selects one with `PACKAGE_EVIDENCE.idFromName(packageName)`. Its identity is the validated package name, not the version pair. All versions of one package therefore share a `PackageEvidence` object and its SQLite storage.
 
-The object has three internal POST paths: `/metadata`, `/measurements`, and `/briefing-evidence`. The Worker's ordinary `fetch` handler returns 404. See the [evidence client](../../server/api/package/[packageName]/compare/_internals/evidenceClient.ts), [object implementation](../../workers/evidence/index.ts), and [package-name schema](../../shared/comparison/package/package.defs.ts).
+The object has four internal POST paths: `/metadata`, `/publication-times`, `/measurements`, and `/briefing-evidence`. The Worker's ordinary `fetch` handler returns 404. See the [evidence client](../../server/api/package/[packageName]/compare/_internals/evidenceClient.ts), [object implementation](../../workers/evidence/index.ts), and [package-name schema](../../shared/comparison/package/package.defs.ts).
 
-`/metadata` accepts JSON with `packageName`. The other paths also require `from` and `to`. The shared npm-name schema validates the package name. Each version/tag is trimmed and limited to 1–256 characters.
+`/metadata` accepts JSON with `packageName`. The other paths also require `from` and `to`. The shared npm-name schema validates the package name. Measurement and briefing selectors are trimmed and limited to 1–256 characters. Publication dates require exact semantic versions, without tags, ranges, whitespace, or a `v` prefix.
 
 The object rejects:
 
@@ -37,7 +37,7 @@ length uses JavaScript's `Number` conversion. Only a finite value greater than 1
 Header checks run before the body is read. Workerd first decodes the body with `Request.text()`;
 the producer then measures the UTF-8 encoding of that text. Exactly 16,384 bytes is accepted by
 the size check. This is not a streaming limit or a measurement of the original wire bytes.
-The two body readers keep their own schemas and invalid-request messages. Their Effect workflows
+These body readers keep their own schemas and invalid-request messages. Their Effect workflows
 map body-reading, encoding, decoding, and size-response failures to the reader's 400 response.
 If constructing that final response fails, the original error escapes to the caller. Errors use JSON
 `{"error":"…"}` bodies with `application/json; charset=utf-8`.
@@ -45,18 +45,25 @@ If constructing that final response fails, the original error escapes to the cal
 The paths return different data:
 
 - `/metadata` returns the parsed npm package index used by the public package-metadata API and dependency resolver. The index includes published versions, distribution tags, modification time, and the latest release's deprecation notice when present. Both provider and binding responses must pass shared schemas and match the requested package. Missing bindings and storage failures have no direct-registry fallback.
+- `/publication-times` returns the requested From and To releases, each with either a normalized UTC publication timestamp or an explicit unavailable state. It does not return the full registry document or the stored package-wide index. The [shared schemas](../../shared/comparison/package/publicationTimes.defs.ts) define its exact-release request and response.
 - `/measurements` returns the browser-facing `PackageMeasurementsResponse`: provider and advisory comparisons, a tarball summary (`status`, reasons, URL, file count, and changelog count), bounded bundled-type evidence, and install-script findings and coverage for each version. It also compares observed install-file fingerprints. A tarball is the package's compressed archive. File inventories, hashes, link targets, and changelog bodies are removed. The Nuxt [measurements route](../../server/api/package/[packageName]/compare/measurements/index.get.ts) calls the binding; the [response types](../../shared/comparison/comparison.defs.ts) and [comparison page](../../app/components/comparison/ComparisonDetails.vue) use this compact result.
 - `/briefing-evidence` returns an internal evidence packet, not the tarball object or rendered browser data. `getComparisonFacts` gives the builder full archive inventories and captured changelog text. The resulting packet is limited to 48 KiB of serialized data and 64 sources. It may include selected, bounded changelog prose, but never the file inventory. See the [packet builder](../../server/comparison/briefing/evidence/build.ts), [packer](../../server/comparison/briefing/evidence/packing.ts), and [shared packet schema](../../shared/comparison/briefing/briefing.defs.ts). [Briefing](briefing.md) covers the service and display of cited sources.
 
 The private client uses Effect to decode requests, call the binding, decode JSON responses, and check
-their identities. Its request decoder is synchronous; the three getters return Promises. Invalid comparison
-requests fail before binding selection. Metadata input validation also runs before binding selection,
-but its schema error remains distinct from the later sanitized service errors.
+their identities. Its getters return Promises. Invalid comparison and publication-date requests fail
+before binding selection. Metadata input validation also runs before binding selection, but its schema
+error remains distinct from the later sanitized service errors.
 
 Missing bindings, transport failures, upstream non-2xx responses, and malformed responses become a
 sanitized `PackageEvidenceClientError`. Existing client errors retain their category and upstream status.
 Unexpected binding or response faults are transport failures for comparison requests and protocol
 failures for metadata. The public measurements handler returns a generic 503.
+
+The public [publication-times handler](../../server/api/package/[packageName]/publication-times.get.ts)
+accepts exact `from` and `to` query releases, including equal or reversed pairs. Native H3 validation
+runs before binding access. Responses use `Cache-Control: no-store`; invalid input returns 400, and
+service or protocol failures return a sanitized 503. The client rejects extra response fields, invalid
+or noncanonical timestamps, and mismatched package or version identities.
 
 Measurement JSON must pass the complete shared `PackageMeasurementsResponseSchema`. The client rejects
 extra fields, including archive inventories. It checks package identity and exact semantic versions
@@ -66,9 +73,9 @@ Tags and `v`-prefixed selectors do not trigger exact-version checks. Measurement
 schemas and reuse existing manifest/provider contracts.
 
 Briefing JSON must pass the bounded packet schema and package/version checks. The private client uses Effect
-to check the declared content length and count bytes while reading, enforcing the existing 48 KiB briefing
-limit. A missing content length is accepted. Measurement and metadata bodies have no client-side byte cap;
-measurement inventory fields are still rejected.
+to check declared content length and count bytes while reading. Briefing responses have a 48 KiB limit;
+publication-date responses have a 16 KiB limit. A missing content length is accepted. Measurement and
+metadata bodies have no client-side byte cap; measurement inventory fields are still rejected.
 
 The reader keeps accepted byte chunks until completion, then copies them into one final buffer for text
 decoding. A failed read or invalid chunk triggers best-effort cancellation, followed by lock release.
@@ -132,6 +139,26 @@ does not modify the collected facts or copy archive inventories; those remain av
 See [collector assembly](../../server/comparison/collect.ts), [declaration derivation](../../server/comparison/declarations/compare.ts), and [measurement derivation](../../server/comparison/measurements/compare.ts).
 
 ## Provider behavior and preservation boundaries
+
+### npm publication dates
+
+Publication dates use a separate full JSON request to the fixed public npm registry. The abbreviated
+metadata used by package selection does not supply these dates. Scoped names are encoded once.
+Requests send no credentials or caller trace headers, follow no redirects, and do not retry.
+
+The [provider](../../server/httpDependencies/npm/publicationTimes.ts) limits the decoded response body
+to 8 MiB. It checks declared length and counts streamed bytes. Its ten-second deadline includes body
+reading. Failure or interruption cancels the reader and releases its lock.
+
+The expected releases are the document's own exact-version keys in `versions`. The provider reads only
+their corresponding entries in `time`, validates calendar dates, and normalizes accepted timestamps
+to UTC. It does not decode or retain manifest values. Registry `created` and `modified` values and
+evidence collection times are not release publication dates.
+
+A nonempty expected set with every timestamp valid is `available`. Some valid timestamps produce a
+`partial` index; none produce `unavailable`. Valid dates survive missing or malformed dates for other
+releases. Transport, size, deadline, malformed-document and package-identity failures remain errors.
+The private endpoint projects each requested release independently, including equal From and To versions.
 
 ### npm archive inspection
 
@@ -312,23 +339,24 @@ A successful but empty/unmatched listing can be partial. A failed listing with a
 
 The [cache lifetime decision](adrs/evidence-cache-lifetimes.md) explains the freshness/reuse tradeoff. A time-to-live (TTL) controls expiry, not total storage size.
 
-The object supplies cache and capacity-check services to the collector; the collector has no process-global cache. Comparison evidence keys are SHA-256 digests of JSON-serialized scope inputs. The metadata index uses a versioned key containing the package name. Each package object's SQLite cache reuses that package's provider results and archive inspections across users and frontend instances.
+The object supplies cache and capacity-check services to the collector; the collector has no process-global cache. Comparison evidence keys are SHA-256 digests of JSON-serialized scope inputs. Metadata and publication-date indexes use separate versioned keys containing the package name. Each package object's SQLite cache reuses that package's provider results and archive inspections across users and frontend instances.
 
 The collector reuses fixed schema guards, cacheability checks, and read-only cache options within each module.
 Each lookup still owns its Effect context, diagnostic observer, and request-specific work. Archive URL checks
 also reuse their fixed operators, while parsing each input lazily. Reuse changes neither accepted URLs nor
 cache keys, expiry, or stored values; public projections and failure objects keep their existing ownership.
 
-| Evidence             | Key inputs                                                                                                                                                      | Expiry and write rule                                         |
-| -------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------- |
-| npm metadata index   | `package-metadata-v1`, package name                                                                                                                             | 1,800,000 ms (30 minutes); schema-valid matching package only |
-| npm manifest         | `comparison-evidence-v1`, package name, requested version/tag                                                                                                   | 300,000 ms; every schema-valid manifest                       |
-| OSV pair             | `comparison-evidence-v1`, package name, resolved from/to versions                                                                                               | 300,000 ms; only when both sides are `available`              |
-| Bundlephobia version | `comparison-evidence-v1`, package name, resolved version                                                                                                        | 300,000 ms; only `available`                                  |
-| GitHub release notes | `comparison-evidence-v1`, package name and both full resolved manifests                                                                                         | 300,000 ms; only `available`                                  |
-| Inspected archive    | `archive-inspector-v4-install-analysis-v5`, package name, declared scripts, and integrity policy (exact SRI string when present, otherwise SHA-1 shasum policy) | No expiry; `available` and `partial` only                     |
+| Evidence              | Key inputs                                                                                                                                                      | Expiry and write rule                                                 |
+| --------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------- |
+| npm metadata index    | `package-metadata-v1`, package name                                                                                                                             | 1,800,000 ms (30 minutes); schema-valid matching package only         |
+| npm publication dates | `package-publication-times-v1`, package name                                                                                                                    | 1,800,000 ms (30 minutes); matching complete `available` indexes only |
+| npm manifest          | `comparison-evidence-v1`, package name, requested version/tag                                                                                                   | 300,000 ms; every schema-valid manifest                               |
+| OSV pair              | `comparison-evidence-v1`, package name, resolved from/to versions                                                                                               | 300,000 ms; only when both sides are `available`                      |
+| Bundlephobia version  | `comparison-evidence-v1`, package name, resolved version                                                                                                        | 300,000 ms; only `available`                                          |
+| GitHub release notes  | `comparison-evidence-v1`, package name and both full resolved manifests                                                                                         | 300,000 ms; only `available`                                          |
+| Inspected archive     | `archive-inspector-v4-install-analysis-v5`, package name, declared scripts, and integrity policy (exact SRI string when present, otherwise SHA-1 shasum policy) | No expiry; `available` and `partial` only                             |
 
-Mutable comparison evidence expires after five minutes; the package metadata index expires after thirty minutes. Expired entries are deleted on cache access. Errors and non-cacheable partial/unavailable results are not saved. Later explicit requests can retry failed refreshes.
+Mutable comparison evidence expires after five minutes; metadata and publication-date indexes expire after thirty minutes. Expired entries are deleted on cache access. Errors and non-cacheable partial/unavailable results are not saved. Later explicit requests can retry failed refreshes.
 
 Archive keys follow verified content identity, package identity, and declared scripts, not a version or tarball URL. Package identity constrains the accepted archive root. Matching integrity policies and scripts within a package can share a successful/partial inspection; the returned value gets the caller's manifest URL. Failed inspections are retried. SRI and SHA-1 policies cannot collide. A changed inspector revision creates a new key for changed inspection rules.
 
@@ -341,7 +369,7 @@ Complete measurement responses and briefing packets are not cached. They are ass
 - Effect keeps one pending collection per identical `(path, decoded request)` and removes only that collection after success or failure.
 - The SQLite cache shares loads by evidence key.
 - Collector branches share request-local manifest effects.
-- Metadata requests share in-flight SQLite loads by package key. Only cache misses take a response-collection permit.
+- Metadata and publication-date requests share in-flight SQLite loads by their separate package keys. Different release pairs share one pending publication index. Only cache misses take a collection permit; publication dates use a separate limit from other evidence.
 
 Versions with matching archive content can share inspection within one package object. Unrelated request paths remain separate.
 
@@ -416,10 +444,10 @@ See [SQLite implementation](../../workers/evidence/store.ts), [error types](../.
 
 ## Admission, deadlines, and disconnect behavior
 
-Three capacity checks reject excess work immediately rather than queueing callers:
+Capacity checks reject excess work immediately rather than queueing callers:
 
-- Up to 16 active incoming object requests, including body read/validation. Excess requests return 503 with `Retry-After: 1`.
-- Up to 2 active distinct evidence response collections. Identical in-flight requests share work before taking a permit. Saturation returns the same temporary 503.
+- Up to 16 active incoming evidence object requests, including body read/validation. Publication-date requests have a separate limit of 16. Excess requests return 503 with `Retry-After: 1`.
+- Up to 2 active distinct evidence response collections, including metadata cache misses. Publication-date cache misses have a separate limit of 2. Identical in-flight requests share work before taking a permit. Saturation returns the same temporary 503.
 - Up to 2 active archive inspections. Cache hits need no permit; safe-URL cache misses do. Capacity failure propagates through the cache bridge as temporary 503 with `Retry-After: 1`.
 
 These module-level limits apply within a Worker isolate, not per package or across the fleet. Permits are released on success, typed failure, defect, or Effect interruption. Other backend failures return generic 503 without the capacity retry header. See [admission implementation](../../workers/evidence/admission.ts) and [permit tests](../../workers/evidence/admission.unit.ts).

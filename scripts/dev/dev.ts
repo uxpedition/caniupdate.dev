@@ -1,8 +1,8 @@
 // The local launcher: one supervisor for the three runtimes the application now needs.
 //
-// - the private evidence Worker on 8790 (its Durable Object namespace owns the shared provider evidence),
-// - the private briefing Worker on 8791 (its D1 database and job Durable Objects own generation and snapshots),
-// - the frontend on 5173: Nuxt with HMR, or the built Worker from `.output/server/wrangler.json` under `--built`.
+// - the private evidence Worker on 5402 (its Durable Object namespace owns the shared provider evidence),
+// - the private briefing Worker on 5403 (its D1 database and job Durable Objects own generation and snapshots),
+// - the frontend on 5401: Nuxt with HMR, or the built Worker from `.output/server/wrangler.json` under `--built`.
 //
 // The migration runs against the briefing Worker's configuration, because that is the only local owner of the D1
 // database. Each Wrangler session owns a subdirectory of the persistence root: sharing one directory makes their

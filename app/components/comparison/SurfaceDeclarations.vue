@@ -10,7 +10,7 @@ defineProps<{ versions: readonly SurfaceVersion[] }>();
 </script>
 
 <template>
-  <details class="group mt-5 border-t border-border text-xs leading-relaxed">
+  <details class="group mt-5 rounded-lg border border-border bg-card px-3 text-xs leading-relaxed">
     <summary
       class="flex w-fit cursor-pointer list-none items-center gap-2 rounded py-3 text-muted-foreground hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring [&::-webkit-details-marker]:hidden"
     >
@@ -32,7 +32,8 @@ defineProps<{ versions: readonly SurfaceVersion[] }>();
             scope="col"
             class="px-2 py-2 font-mono font-normal wrap-anywhere"
           >
-            {{ version.version }}
+            <span class="font-body text-muted-foreground">{{ index === 0 ? 'From version' : 'To version' }}</span>
+            <span class="ml-2 text-foreground">{{ version.version }}</span>
           </th>
         </tr>
       </thead>

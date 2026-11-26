@@ -21,7 +21,7 @@ nub ci
 nub run dev
 ```
 
-Open <http://localhost:5173>, search for a package, and select the versions to compare.
+Open <http://localhost:5401>, search for a package, and select the versions to compare.
 
 Local development needs no Cloudflare account or paid AI provider. The launcher applies local database migrations, then starts both backend Workers and the frontend.
 

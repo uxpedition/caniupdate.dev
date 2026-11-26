@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
-import type { SelectOption } from '~/components/form/select.defs';
+import type { SelectOption } from '~/components/ui/select.defs';
 
 import { filterVersionOptions } from './versionSearch';
 
