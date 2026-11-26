@@ -4,9 +4,11 @@
 
 ## Skill routing
 
-Before any response or task action on a new user task—including clarifying questions, planning, or codebase exploration—read [using-agent-skills](.agents/skills/using-agent-skills/SKILL.md) and follow its mandatory routing guidance. Read the applicable skills before performing the work they govern. Re-evaluate routing when the task's scope or development phase changes.
+For software engineering work, load the global `using-engineering-skills` router before planning or acting and read only the applicable playbooks. Re-evaluate when the engineering scope changes. Skip the router for creative writing, prose editing, or other non-engineering tasks unless requested.
 
-Reuse skills already loaded in the current context; reload after context loss. Respect user-only invocation restrictions and existing authorization boundaries. Use the harness's skill loader when available, otherwise read the local files directly.
+Install the shared skills by running `bash ./setup.sh` from the Home Repo. Use the harness’s skill loader, or read `~/.agents/skills/using-engineering-skills/SKILL.md` directly. Reuse loaded skills until context is lost. Respect user-only invocation restrictions and existing authorization boundaries.
+
+When writing a handoff, preserve the exact OS-temporary `workDir` path, accepted scope, approval state, task status, and verification outcomes. Do not commit the handoff or other working artifacts.
 
 ## Required Effect programming model
 
