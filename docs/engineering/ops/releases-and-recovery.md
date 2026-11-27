@@ -110,6 +110,12 @@ when available. Requests blocked by the smoke origin policy are identified expli
 all network records, including any beyond the saved limit. These records provide context; they do not change
 the existing console-error and uncaught-error failure gate.
 
+`browsers[].search` counts search requests, responses, and failed requests, including how many requests and
+responses matched the smoke test's expected search term. It records the last search response status. On a search
+failure, `inputMatches` says whether the input still contains the expected term; it is omitted if the input could
+not be inspected. These fields distinguish an absent request from a failed or unanswered request without recording
+search terms, request headers, or response bodies.
+
 URLs retain their origin and path, including external resource addresses, but omit credentials, queries, and
 fragments. Asset names and integrity hashes are retained so resource-loading failures can be investigated.
 Messages redact known Access credentials, credential-like assignments, authorization values, JWTs, email

@@ -1,3 +1,4 @@
+import { Effect } from 'effect';
 import type { Page, Request } from 'playwright';
 
 import type { SmokeConfig } from './config.ts';
@@ -45,6 +46,16 @@ export type BrowserNetworkDiagnostic = {
   resourceType: string;
   reason: string;
   status?: number;
+};
+
+export type SearchDiagnostics = {
+  requests: number;
+  matchingRequests: number;
+  responses: number;
+  matchingResponses: number;
+  failedRequests: number;
+  lastStatus?: number;
+  inputMatches?: boolean;
 };
 
 function sanitizeSource(source: string): string {
@@ -190,3 +201,54 @@ export function captureBrowserErrors(page: Page, config: SmokeConfig, diagnostic
     recordBrowserError(diagnostics, config, entry);
   });
 }
+
+export function captureSearchDiagnostics(page: Page, config: SmokeConfig): SearchDiagnostics {
+  const diagnostics: SearchDiagnostics = {
+    requests: 0,
+    matchingRequests: 0,
+    responses: 0,
+    matchingResponses: 0,
+    failedRequests: 0,
+  };
+
+  const isSearch = (url: URL) => url.origin === config.frontendOrigin.origin && url.pathname === '/api/search';
+
+  page.on('request', (request) => {
+    const url = new URL(request.url());
+
+    if (!isSearch(url)) return;
+
+    diagnostics.requests++;
+
+    if (url.searchParams.get('text') === 'is-number') diagnostics.matchingRequests++;
+  });
+  page.on('response', (response) => {
+    const url = new URL(response.url());
+
+    if (!isSearch(url)) return;
+
+    diagnostics.responses++;
+
+    if (url.searchParams.get('text') === 'is-number') diagnostics.matchingResponses++;
+    diagnostics.lastStatus = response.status();
+  });
+  page.on('requestfailed', (request) => {
+    if (isSearch(new URL(request.url()))) diagnostics.failedRequests++;
+  });
+
+  return diagnostics;
+}
+
+export const captureSearchInput = (page: Page, diagnostics: SearchDiagnostics | undefined) =>
+  Effect.tryPromise({
+    try: () => page.evaluate(() => document.querySelector<HTMLInputElement>('#package-search')?.value === 'is-number'),
+    catch: () => undefined,
+  }).pipe(
+    Effect.timeout('1 second'),
+    Effect.tap((inputMatches) =>
+      Effect.sync(() => {
+        if (diagnostics) diagnostics.inputMatches = inputMatches;
+      }),
+    ),
+    Effect.ignore,
+  );

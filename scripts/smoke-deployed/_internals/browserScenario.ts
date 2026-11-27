@@ -9,13 +9,10 @@ import {
 } from '../../../shared/comparison/briefing/briefingJob.defs.ts';
 import { parseBuildIdentity } from '../../../shared/site/buildIdentity.ts';
 import { installScopedBrowserAccess, playwrightCall } from './browserAccess.ts';
-import { captureBrowserErrors, type BrowserDiagnostics } from './browserDiagnostics.ts';
+import { captureBrowserErrors, type BrowserDiagnostics, type SearchDiagnostics } from './browserDiagnostics.ts';
+import { searchPackage } from './browserSearch.ts';
 import type { SmokeConfig } from './config.ts';
-import {
-  decodePackageDeclarationsResponse,
-  decodePackageMeasurementsResponse,
-  decodePackageSearchResponse,
-} from './contracts.ts';
+import { decodePackageDeclarationsResponse, decodePackageMeasurementsResponse } from './contracts.ts';
 import { SmokeFailure } from './errors.ts';
 
 const FIXTURE_BULLET = 'Smoke fixture: inspect the package changes before updating.';
@@ -53,6 +50,7 @@ export type BrowserOutcome = {
   browserErrors: BrowserDiagnostics;
   failureStage?: string;
   failureDetail?: { step?: string; operation?: string; timeoutMs?: number };
+  search?: SearchDiagnostics;
 };
 
 const atStep = <A>(step: string, effect: Effect.Effect<A, SmokeFailure>): Effect.Effect<A, SmokeFailure> =>
@@ -105,41 +103,6 @@ const verifyFooter = (page: Page, config: SmokeConfig): Effect.Effect<void, Smok
       try: () => parseBuildIdentity(config.expectedSha, href.slice(0, -suffix.length)),
       catch: () => new SmokeFailure('browser-interaction'),
     });
-  });
-
-const searchPackage = (page: Page, config: SmokeConfig): Effect.Effect<void, SmokeFailure> =>
-  Effect.gen(function* () {
-    const responseFiber = yield* Effect.forkChild(
-      playwrightCall('browser-interaction', () =>
-        page.waitForResponse((candidate) => {
-          const url = new URL(candidate.url());
-
-          return (
-            url.origin === config.frontendOrigin.origin &&
-            url.pathname === '/api/search' &&
-            url.searchParams.get('text') === 'is-number'
-          );
-        }),
-      ),
-      { startImmediately: true },
-    );
-
-    yield* Effect.yieldNow;
-    yield* playwrightCall('browser-interaction', () => page.locator('#package-search').fill('is-number'));
-
-    const response = yield* Fiber.join(responseFiber);
-    const search = yield* decodePackageSearchResponse(playwrightCall('browser-interaction', () => response.json()));
-
-    if (response.status() !== 200 || !search.data.some((item) => item.name === 'is-number')) {
-      return yield* Effect.fail(new SmokeFailure('package-search'));
-    }
-
-    yield* playwrightCall('browser-interaction', () =>
-      page
-        .getByRole('option', { name: /^is-number\b/ })
-        .first()
-        .click(),
-    );
   });
 
 const selectVersion = (page: Page, label: string, version: string): Effect.Effect<void, SmokeFailure> =>
@@ -330,9 +293,9 @@ const verifyBriefingRender = (page: Page, fixtureBullet?: string): Effect.Effect
     yield* waitForOpaqueSurface(page, '[aria-label="AI briefing"]');
   });
 
-const compare = (page: Page, config: SmokeConfig): Effect.Effect<void, SmokeFailure> =>
+const compare = (page: Page, config: SmokeConfig, outcome: BrowserOutcome): Effect.Effect<void, SmokeFailure> =>
   Effect.gen(function* () {
-    yield* atStep('package-search', searchPackage(page, config));
+    yield* atStep('package-search', searchPackage(page, config, outcome));
     yield* atStep('select-from-version', selectVersion(page, 'From version', '6.0.0'));
     yield* atStep('select-to-version', selectVersion(page, 'To version', '7.0.0'));
 
@@ -396,7 +359,7 @@ const exercisePage = (
 
     yield* atStep('briefing-interception', interceptBriefingSubmissions(page, config, outcome));
     yield* atStep('homepage', openHomepage(page, config, resolve(output, `${outcome.browser}-homepage.png`)));
-    yield* atStep('comparison', compare(page, config));
+    yield* atStep('comparison', compare(page, config, outcome));
     yield* atStep('reload', verifyReload(page));
     yield* atStep('footer', verifyFooter(page, config));
     yield* playwrightCall('browser-interaction', () =>
