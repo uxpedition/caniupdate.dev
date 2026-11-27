@@ -64,6 +64,9 @@ const telemetry = import.meta.client ? useNuxtApp().$telemetry : undefined;
 
 const formElement = ref<HTMLFormElement | null>(null);
 
+// Vue's mounted hook marks when this form's native input handlers are attached.
+const formReady = ref(false);
+
 const retryPackageSearch = () => {
   // Explicit retry restores native input focus/opening; background results must not open the combobox.
   formElement.value?.querySelector<HTMLInputElement>('#package-search')?.focus();
@@ -274,6 +277,8 @@ const shouldCaptureFormRelocation = (to: RouteLocationNormalized, from: RouteLoc
   });
 
 onMounted(() => {
+  formReady.value = true;
+
   removeFormNavigationGuard = router.beforeEach((to, from) => {
     Bool.match(shouldCaptureFormRelocation(to, from), {
       onFalse: () => undefined,
@@ -335,8 +340,9 @@ onBeforeUnmount(() => {
             :model-value="draft.selectedPackage"
             v-model:search-term="draft.searchTerm"
             inset
-            placeholder="Search packages"
+            :placeholder="formReady ? 'Search packages' : 'Loading search…'"
             data-testid="package-search"
+            :disabled="!formReady"
             :items="packageOptions"
             :loading="isFetching"
             :empty-text="searchResult && !isError ? 'No matching packages' : undefined"
@@ -381,7 +387,7 @@ onBeforeUnmount(() => {
               :size="variant === 'home' ? 'lg' : 'md'"
               :items="versionOptions"
               :search="versionSearch"
-              :disabled="versionSelectDisabled"
+              :disabled="!formReady || versionSelectDisabled"
               :loading="isMetadataFetching"
               loading-text="Loading versions…"
               @update:model-value="selectFrom"
@@ -407,7 +413,7 @@ onBeforeUnmount(() => {
               :size="variant === 'home' ? 'lg' : 'md'"
               :items="toVersionOptions"
               :search="versionSearch"
-              :disabled="versionSelectDisabled"
+              :disabled="!formReady || versionSelectDisabled"
               :loading="isMetadataFetching"
               loading-text="Loading versions…"
               @update:model-value="selectTo"
@@ -428,7 +434,7 @@ onBeforeUnmount(() => {
           type="submit"
           :size="variant === 'home' ? 'lg' : 'md'"
           class="w-full"
-          :disabled="!canCompare || isSubmitting"
+          :disabled="!formReady || !canCompare || isSubmitting"
           :loading="isSubmitting"
         >
           Compare versions

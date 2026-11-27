@@ -91,6 +91,7 @@ Exercise the actual public surface, not only bundle compilation:
 For frontend/build configuration changes, exercise Firefox and Chromium. The [entry-import-map decision](../adrs/firefox-entry-import-map.md) records the historical Firefox failure, retained startup workaround, and limits of that observation.
 
 Routine contribution checks and [local smoke](development.md#exercise-the-asynchronous-briefing-without-paid-inference) use a fixture. Deployed browser smoke intercepts briefing POST before dispatch, validates the response envelope, and checks fixture text and citation rendering after comparison and reload.
+Deployed browser smoke waits until the package search control is enabled before entering its search term.
 
 That deployed smoke does not exercise provider generation, durable briefing reuse, or subscription completion. A separate, intentionally authorized stage provider check can use the stage key and incur charges. It is not part of default smoke. It authorizes neither production calls nor production-key reuse.
 

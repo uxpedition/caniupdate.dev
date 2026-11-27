@@ -163,6 +163,7 @@ const verifyCachedPrefill = async (page: Page) => {
 const verifyCompositionInput = async (page: Page) => {
   // Opening the popup flushes controlled input props; composition begins in the next native event turn.
   await page.getByRole('combobox', { name: 'Package', exact: true }).focus();
+  await page.waitForFunction(() => document.getElementById('package-search')?.getAttribute('aria-expanded') === 'true');
   await page.evaluate(() => {
     const input = document.getElementById('package-search');
 

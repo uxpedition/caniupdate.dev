@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { chromium, firefox } from 'playwright';
 
 import { verifyPendingBriefingUi } from './_internals/briefingUiFixture.ts';
+import { verifyComparisonHydration } from './_internals/comparisonHydration.ts';
 import { verifyComparisonIndexing } from './_internals/comparisonIndexing.ts';
 import { verifyComparisonMotion } from './_internals/comparisonMotion.ts';
 import { comparisonStatusRuntime } from './_internals/comparisonStatus.ts';
@@ -105,6 +106,7 @@ try {
     }
 
     for (const engine of process.argv.includes('--browsers') ? [chromium, firefox] : []) {
+      await verifyComparisonHydration(engine);
       await verifyComparisonMotion(engine);
       await verifyComparisonUi(engine);
       await verifyPendingBriefingUi(engine);

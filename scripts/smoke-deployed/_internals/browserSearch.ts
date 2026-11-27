@@ -16,6 +16,14 @@ export const searchPackage = (
   Effect.gen(function* () {
     outcome.search = yield* Effect.sync(() => captureSearchDiagnostics(page, config));
 
+    yield* playwrightCall('browser-interaction', () =>
+      page.waitForFunction(() => {
+        const input = document.querySelector('#package-search');
+
+        return input instanceof HTMLInputElement && !input.disabled;
+      }),
+    );
+
     const responseFiber = yield* Effect.forkChild(
       playwrightCall('browser-interaction', () =>
         page.waitForResponse((candidate) => {

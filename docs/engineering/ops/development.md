@@ -161,10 +161,12 @@ These fixtures have no queue, credentials, or external providers. Workerd tests 
 
 For browser recovery, install the pinned Playwright browsers with `nub exec playwright install --with-deps chromium firefox`, then run `nub run smoke:comparison:built --browsers`. Each browser receives an initial `503`, recovers declarations without changing the comparison URL, and reloads successfully with `200`. Missing backend bindings deliberately keep measurements and AI notes unavailable. For manual inspection, `nub run smoke:comparison:built --serve` serves the same fixtures on loopback port `5273`; open `/recovery-fixture/1.0.0...2.0.0` once for the initial failure and client recovery.
 
-The browser option also checks cold-cache measurement hydration, the homepage entrance, form movement in both
-directions, browser Back/Forward, and reduced motion in Chromium and Firefox. A slow-read fixture verifies that the
-optional deadline still lets declaration HTML render before those reads finish.
-It writes screenshots to an operating-system temporary directory and prints their paths.
+The browser option also checks search with delayed client startup, cold-cache measurement hydration, the homepage
+entrance, form movement in both directions, browser Back/Forward, and reduced motion in Chromium and Firefox.
+The comparison form keeps its controls disabled until the browser mounts it, so early input cannot be lost during
+hydration. Search shows “Loading search…” until then and remains unavailable if client startup fails.
+A slow-read fixture verifies that the optional deadline still lets declaration HTML render before those reads finish.
+The browser checks write screenshots to an operating-system temporary directory and print their paths.
 
 The comparison smoke also checks dependency resolution with the real frontend and evidence Workers and fixed registry fixtures. It verifies non-cacheable redirects to the lowest matching published releases, shared metadata reuse, no-match responses, and recovery from temporary metadata failures. With `--browsers`, Chromium and Firefox open the changed-dependency popover, check that hovering makes no dependency metadata request, and follow copied links in a new tab and links activated with the keyboard.
 
