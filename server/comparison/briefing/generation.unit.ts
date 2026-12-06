@@ -178,6 +178,38 @@ describe('generateBriefing', () => {
     expect(JSON.stringify(body)).toContain(citingPacket().packageName);
   });
 
+  it.each([
+    {
+      apiUrl: 'https://openrouter.ai/api/v1',
+      model: 'openai/gpt-6.1-terra',
+      effort: 'medium',
+    },
+    {
+      apiUrl: 'https://openrouter.ai/api/v1',
+      model: 'deepseek/deepseek-v4.1-flash',
+      effort: undefined,
+    },
+    {
+      apiUrl: target.apiUrl,
+      model: 'openai/gpt-6.1-terra',
+      effort: undefined,
+    },
+  ])('pins medium reasoning only for OpenRouter Terra ($apiUrl, $model)', async ({ apiUrl, model, effort }) => {
+    fetchMock.mockImplementation(async () => providerResponse());
+
+    await Effect.runPromise(
+      generateBriefing(citingPacket(), { ...target, apiUrl, model }).pipe(Effect.provide(FetchHttpClient.layer)),
+    );
+
+    const call = fetchMock.mock.calls[0];
+
+    if (call === undefined) throw new Error('Expected a provider request');
+    const body: unknown = await new Request(call[0], call[1]).json();
+
+    if (effort === undefined) expect(body).not.toHaveProperty('reasoning');
+    else expect(body).toHaveProperty('reasoning.effort', effort);
+  });
+
   it('drops uncited sources and renumbers the kept ones from zero', async () => {
     fetchMock.mockImplementation(async () =>
       providerResponse([

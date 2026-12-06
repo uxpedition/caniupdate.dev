@@ -143,11 +143,21 @@ const providerClient = (target: BriefingProviderTarget, session: string) =>
       ),
   });
 
+const DEFAULT_MODEL_CONFIG = { max_output_tokens: MAX_OUTPUT_TOKENS };
+
+const OPENROUTER_TERRA_CONFIG = { ...DEFAULT_MODEL_CONFIG, reasoning: { effort: 'medium' } };
+
+// Pin the evaluated effort for the OpenRouter Terra profile without changing other providers' requests.
+const selectModelConfig = Match.type<BriefingProviderTarget>().pipe(
+  Match.when({ apiUrl: 'https://openrouter.ai/api/v1', model: 'openai/gpt-6.1-terra' }, () => OPENROUTER_TERRA_CONFIG),
+  Match.orElse(() => DEFAULT_MODEL_CONFIG),
+);
+
 export const providerLayer = (
   target: BriefingProviderTarget,
   session: string,
 ): Layer.Layer<LanguageModel.LanguageModel, never, HttpClient.HttpClient> =>
   OpenAiLanguageModel.layer({
     model: target.model,
-    config: { max_output_tokens: MAX_OUTPUT_TOKENS },
+    config: selectModelConfig(target),
   }).pipe(Layer.provide(providerClient(target, session)));

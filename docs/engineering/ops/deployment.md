@@ -161,6 +161,10 @@ These account permissions cover existing account resources, not just stage names
 
 Production is intended to use OpenRouter at `https://openrouter.ai/api/v1/chat/completions`, with a dedicated key and operator-set spend limit. Operators choose budget amounts and reset intervals.
 
+For the GPT-6.1 Terra setup, pair that endpoint with `AI_BRIEFING_MODEL=openai/gpt-6.1-terra`.
+The briefing Worker explicitly requests medium reasoning for this pair; there is no separate setting to add.
+Verify fresh generations in staging before changing the production variable. Existing briefings are reused when their evidence matches.
+
 Stage real-provider checks need a separate key. The official stage requires its own real-provider configuration; checks that generate fresh briefings can incur charges. Default contributor checks use fixtures only.
 
 Self-hosters can use another provider supporting the OpenAI-compatible Chat Completions contract. HTTPS is required except for loopback fixtures. Endpoint query parameters are rejected.
