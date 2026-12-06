@@ -87,7 +87,7 @@ The amended evidence Worker measured 1452.87/285.56 KiB raw/gzip, +8.48/+2.21 Ki
 
 The actual client graph remained 14 chunks/379 module occurrences, with no Drizzle/schema/history modules. Lint retained only 12 existing warnings. This amendment involved no remote deployment or D1/DO/Queue reset.
 
-**Local (2026-10-05):** The user explicitly changed retention to discard old briefing rows. The original launcher was stopped and its D1 subtree backed up. Verified implementation revision `bae6694` then reset only `package_briefings` and its old migration history in `/home/adrian/projects/can-i-npm-update/.wrangler/state`.
+**Local (2026-10-05):** The user explicitly changed retention to discard old briefing rows. The original launcher was stopped and its D1 subtree backed up. Verified implementation revision `bae6694` then reset only `package_briefings` and its old migration history in the original checkout's `.wrangler/state` directory.
 
 Wrangler applied `20261004204918_lovely_nomad.sql`. The observed row count was zero. Primary-key/nullability/default/index metadata matched, and no migrations remained pending.
 
