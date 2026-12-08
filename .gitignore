@@ -30,3 +30,6 @@ logs
 
 # Local agent designs and execution plans
 /docs/superpowers/
+
+# Local agent skills
+/.agents/skills/local-*/
