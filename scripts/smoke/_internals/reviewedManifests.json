@@ -101,12 +101,21 @@
   {
     "name": "vite",
     "version": "8.3.4",
+    "engines": {
+      "node": "^20.19.0 || >=22.12.0"
+    },
     "dependencies": {
       "postcss": "^8.5.29",
       "rolldown": "~1.2.12",
       "picomatch": "^4.0.7",
       "tinyglobby": "^0.2.17",
       "lightningcss": "^1.33.0"
+    },
+    "peerDependencies": {
+      "@vitejs/devtools": "^0.7.1"
+    },
+    "peerDependenciesMeta": {
+      "@vitejs/devtools": { "optional": true }
     },
     "dist": {
       "tarball": "https://registry.npmjs.org/vite/-/vite-8.3.4.tgz",
@@ -337,6 +346,13 @@
     "engines": {
       "node": "^22.22.3 || ^24.15.0 || >=26.0.0"
     },
+    "exports": {
+      "./config": {
+        "types": "./config.d.ts",
+        "import": "./config.js",
+        "require": "./config.js"
+      }
+    },
     "dist": {
       "tarball": "https://registry.npmjs.org/nuxt/-/nuxt-4.6.2.tgz",
       "shasum": "e7ebd4d78d26b8f53d79e9ab49bb3274ab767081"
@@ -523,6 +539,40 @@
     "dist": {
       "tarball": "https://registry.npmjs.org/vue/-/vue-3.5.44.tgz",
       "shasum": "de7828ab2cf53757ecb920564b7b6c36bf187aca"
+    }
+  },
+  {
+    "name": "nuxt",
+    "version": "4.7.1",
+    "engines": {
+      "node": "^22.22.3 || ^24.15.0 || >=26.0.0"
+    },
+    "exports": {
+      "./config": {
+        "types": "./config.d.ts",
+        "default": "./dist/config.mjs"
+      }
+    },
+    "dist": {
+      "tarball": "https://registry.npmjs.org/nuxt/-/nuxt-4.7.1.tgz",
+      "shasum": "3c96b966668847e6c49cb5aae1d729eaadce9f99"
+    }
+  },
+  {
+    "name": "vite",
+    "version": "8.4.2",
+    "engines": {
+      "node": "^20.19.0 || >=22.12.0"
+    },
+    "peerDependencies": {
+      "@vitejs/devtools": "^0.7.1 || ^0.8.0 || ^0.9.0"
+    },
+    "peerDependenciesMeta": {
+      "@vitejs/devtools": { "optional": true }
+    },
+    "dist": {
+      "tarball": "https://registry.npmjs.org/vite/-/vite-8.4.2.tgz",
+      "shasum": "8ef4081dba81f807dd3cba387f65cb9b802b4fb3"
     }
   }
 ]

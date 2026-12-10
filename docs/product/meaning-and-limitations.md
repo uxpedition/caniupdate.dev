@@ -8,7 +8,7 @@ It compares packages, not your project. It shows facts to help you review an upd
 
 ## Start a comparison
 
-The homepage leads with package search, **From version**, **To version** and **Compare versions**. A compact **What gets compared?** disclosure explains the evidence and its limits. It is part of the initial HTML.
+The homepage leads with package search, **From version**, **To version** and **Compare versions**. The **What gets compared?** section below the featured comparisons explains the evidence and its limits.
 
 After submission, the form stays filled in and moves into the site header. Editing it does not change the displayed facts until another comparison opens. Comparing a release with itself is valid, including two selectors that resolve to the same release.
 

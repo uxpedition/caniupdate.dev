@@ -348,7 +348,7 @@ Missing bindings, transport or upstream failures, and protocol violations become
 
 ### Search indexing pilot
 
-Production allows indexing of the homepage, About, Privacy, and the twenty ordered comparisons in
+Production allows indexing of the homepage, About, Privacy, and the ordered comparisons in
 [`reviewedComparisons.ts`](../../shared/site/reviewedComparisons.ts). Every other valid comparison remains usable
 and shareable, with its own exact canonical URL, but receives `X-Robots-Tag: noindex, follow`.
 
@@ -367,13 +367,18 @@ Sitemap and robots rendering read only the checked-in inventory; they never enum
 evidence, or generate AI notes. The sitemap does not probe current provider availability. Individual responses still
 enforce declaration-backed indexing, and maintainers remove entries whose sources no longer support them.
 
+The homepage links to selected reviewed comparisons in its initial HTML and describes one change per link. The newer
+Nuxt and Vite comparisons also highlight their reviewed change and link to both npm manifests in the initial overview
+when the required declarations are present. A comparison does not need to be featured on the homepage to be listed in
+the sitemap or eligible for indexing.
+
 The sitemap omits `lastmod`. Inventory review dates do not establish when page content changed, and a request
 timestamp would misrepresent freshness. See [release cache verification](ops/releases-and-recovery.md#response-header-changes-and-cached-html)
 before publishing inventory changes.
 
-The inventory covers current major-version migrations and selected older migrations. Package adoption helps
-prioritize candidates; npm downloads are not search-volume measurements. The list is not a ranking of the most
-searched upgrades. Exact registry declarations were checked on 2026-10-18:
+The inventory covers major-version migrations and selected newer upgrades that answer a different question. Package
+adoption helps prioritize candidates; npm downloads are not search-volume measurements. The inventory records when
+each pair's exact registry declarations were reviewed.
 
 | Ordered comparison                    | Required declaration evidence     | Registry sources                                                                                                                           |
 | ------------------------------------- | --------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------ |
@@ -397,6 +402,8 @@ searched upgrades. Exact registry declarations were checked on 2026-10-18:
 | date-fns 3.6.0 → 4.4.0                | Module format                     | [3.6.0](https://registry.npmjs.org/date-fns/3.6.0), [4.4.0](https://registry.npmjs.org/date-fns/4.4.0)                                     |
 | Prettier 2.8.8 → 3.9.10               | Node requirement                  | [2.8.8](https://registry.npmjs.org/prettier/2.8.8), [3.9.10](https://registry.npmjs.org/prettier/3.9.10)                                   |
 | Vue 2.7.16 → 3.5.44                   | Compiler and runtime dependencies | [2.7.16](https://registry.npmjs.org/vue/2.7.16), [3.5.44](https://registry.npmjs.org/vue/3.5.44)                                           |
+| Nuxt 4.6.2 → 4.7.1                    | Package exports                   | [4.6.2](https://registry.npmjs.org/nuxt/4.6.2), [4.7.1](https://registry.npmjs.org/nuxt/4.7.1)                                             |
+| Vite 8.3.4 → 8.4.2                    | Optional devtools peer range      | [8.3.4](https://registry.npmjs.org/vite/8.3.4), [8.4.2](https://registry.npmjs.org/vite/8.4.2)                                             |
 
 The comparison smoke fixtures retain only the reviewed declaration fields and package identity from these
 manifests. They exercise every entry with available, missing, and insufficient evidence, without external requests.

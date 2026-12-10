@@ -13,6 +13,14 @@ describe('reviewed discovery', () => {
     }
   });
 
+  it('lists recent Vite and Nuxt comparisons without replacing their major migrations', () => {
+    const xml = renderSitemap('https://caniupdate.dev', true);
+
+    for (const path of ['/vite/7.3.7...8.3.4', '/vite/8.3.4...8.4.2', '/nuxt/3.21.11...4.6.2', '/nuxt/4.6.2...4.7.1']) {
+      expect(xml).toContain(`<loc>https://caniupdate.dev${path}</loc>`);
+    }
+  });
+
   it('publishes exact ordered identities and useful static pages without invented modification dates', () => {
     const xml = renderSitemap('https://caniupdate.dev', true);
     expect(xml).toContain('<loc>https://caniupdate.dev/about</loc>');

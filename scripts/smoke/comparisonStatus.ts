@@ -9,7 +9,7 @@ import { verifyComparisonMotion } from './_internals/comparisonMotion.ts';
 import { comparisonStatusRuntime } from './_internals/comparisonStatus.ts';
 import { verifyComparisonUi } from './_internals/comparisonUi.ts';
 import { verifyDependencyLinks, verifyDependencyResolution } from './_internals/dependencyResolution.ts';
-import { verifyDiscovery } from './_internals/discovery.ts';
+import { verifyBrowseNavigation, verifyDiscovery } from './_internals/discovery.ts';
 import {
   verifyMeasurementHydration,
   verifyMeasurementSsr,
@@ -231,6 +231,7 @@ try {
     for (const engine of process.argv.includes('--browsers') ? [chromium, firefox] : []) {
       await verifyComparisonHydration(engine);
       await verifyComparisonMotion(engine);
+      await verifyBrowseNavigation(engine);
       await verifyComparisonUi(engine);
       await verifyPendingBriefingUi(engine);
       await verifyMeasurementHydration(engine);

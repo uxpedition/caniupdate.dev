@@ -6,6 +6,7 @@ import type {
   PackageDeclarationsResponse,
   PackageMeasurementsResponse,
 } from '#shared/comparison/comparison.defs';
+import { findSupportedReviewedComparison } from '#shared/site/reviewedComparisons';
 
 const sides = ['from', 'to'] as const;
 
@@ -44,6 +45,23 @@ export const comparisonFactSources = (
       advisories: measured?.vulnerabilities.advisories ?? [],
     };
   });
+
+const registryManifestUrl = (packageName: string, version: string): string =>
+  `https://registry.npmjs.org/${encodeURIComponent(packageName)}/${encodeURIComponent(version)}`;
+
+export const reviewedComparisonHighlight = (declarations: PackageDeclarationsResponse) =>
+  findSupportedReviewedComparison(declarations).pipe(
+    Option.filter((entry) => Predicate.isNotUndefined(entry.highlightLabel)),
+    Option.map(({ packageName, rationale }) => ({
+      rationale,
+      sources: Arr.map(sides, (side) => {
+        const { version } = declarations[side];
+
+        return { version, url: registryManifestUrl(packageName, version) };
+      }),
+    })),
+    Option.getOrUndefined,
+  );
 
 type AvailableAdvisoryGroups = [
   { kind: 'previous'; label: 'only in From'; entries: AdvisoryGroup[] },

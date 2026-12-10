@@ -1,9 +1,9 @@
 <script setup lang="ts">
-import { Plus } from '@lucide/vue';
 import { onMounted, ref } from 'vue';
 
 import { useHead, useNuxtApp, useRuntimeConfig, useSeoMeta } from '#imports';
 import ComparisonForm from '~/components/comparison/ComparisonForm.vue';
+import HomeComparisonLinks from '~/components/home/HomeComparisonLinks.vue';
 import HomePackageArtwork from '~/components/home/HomePackageArtwork.vue';
 import SiteFooter from '~/components/SiteFooter.vue';
 import SiteWordmark from '~/components/SiteWordmark.vue';
@@ -56,36 +56,29 @@ useSeoMeta(metadata.seo);
         </section>
         <HomePackageArtwork class="mt-8 lg:mt-0" />
       </section>
+      <HomeComparisonLinks />
       <section
-        aria-label="About the comparison"
+        aria-labelledby="what-gets-compared-heading"
         class="max-w-2xl pt-4 pb-8"
         :class="{ 'homepage-form-entrance': entranceStarted }"
       >
-        <details class="group">
-          <summary
-            class="flex w-fit cursor-pointer list-none items-center gap-4 text-sm font-medium outline-offset-4 focus-visible:outline-2 focus-visible:outline-ring"
-          >
-            What gets compared?
-            <Plus
-              aria-hidden="true"
-              class="size-4 text-primary transition-transform group-open:rotate-45 motion-reduce:transition-none"
-            />
-          </summary>
-          <div class="mt-6 space-y-4 text-sm leading-7 text-muted-foreground">
-            <p>
-              Dependencies, Node requirements, exports, types, package sizes, and known security advisories. Optional AI
-              notes add context from the collected evidence and maintainer release notes.
-            </p>
-            <p>
-              Evidence comes from npm metadata and package files, Bundlephobia estimates, and OSV advisory matches.
-              Comparisons link back to their sources.
-            </p>
-            <p>
-              The comparison covers the package, not your project. Bundle estimates describe the package in isolation.
-              Missing evidence leaves gaps; package facts and AI notes do not establish application compatibility.
-            </p>
-          </div>
-        </details>
+        <h2 id="what-gets-compared-heading" class="mb-4 font-mono text-2xl font-bold tracking-tight">
+          What gets compared?
+        </h2>
+        <div class="space-y-4 text-base leading-relaxed text-muted-foreground">
+          <p>
+            Dependencies, Node requirements, exports, types, package sizes, and known security advisories. Optional AI
+            notes add context from the collected evidence and maintainer release notes.
+          </p>
+          <p>
+            Evidence comes from npm metadata and package files, Bundlephobia estimates, and OSV advisory matches.
+            Comparisons link back to their sources.
+          </p>
+          <p>
+            The comparison covers the package, not your project. Bundle estimates describe the package in isolation.
+            Missing evidence leaves gaps; package facts and AI notes do not establish application compatibility.
+          </p>
+        </div>
       </section>
     </UiContainer>
     <SiteFooter width="wide" :class="{ 'homepage-form-entrance': entranceStarted }" />

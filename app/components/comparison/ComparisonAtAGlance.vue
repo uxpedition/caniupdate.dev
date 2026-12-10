@@ -14,6 +14,7 @@ import {
   securityOverview,
   type SummaryRow,
 } from './comparisonDetailPresentation';
+import { reviewedComparisonHighlight } from './comparisonEvidencePresentation';
 import { nodeRequirementNotice } from './nodeRequirementNotice';
 
 const props = defineProps<{
@@ -36,6 +37,8 @@ const nodeNotice = computed(() => {
   return nodeRequirementNotice(packageName, from.version, to.version, comparison.node);
 });
 
+const reviewedChange = computed(() => reviewedComparisonHighlight(props.declarations));
+
 const overview = computed(() => detailOverview(props.rows));
 
 const dependencyCount = computed(() => dependencyChangeCount(props.declarations));
@@ -53,6 +56,20 @@ const positive = (count: number | null | undefined) => Option.exists(Option.from
 <template>
   <section data-comparison-ready aria-labelledby="overview-heading" class="mt-8">
     <h2 id="overview-heading" class="mb-4 text-xl font-medium tracking-tight wrap-anywhere">{{ heading }}</h2>
+    <div v-if="reviewedChange" id="reviewed-change" class="mb-5 max-w-2xl leading-relaxed wrap-anywhere">
+      <p class="text-base">{{ reviewedChange.rationale }}</p>
+      <p class="mt-1 flex flex-wrap gap-x-3 text-sm text-muted-foreground">
+        <span>npm manifests:</span>
+        <a
+          v-for="source in reviewedChange.sources"
+          :key="source.version"
+          :href="source.url"
+          class="text-primary underline underline-offset-4 outline-offset-4 focus-visible:outline-2 focus-visible:outline-ring"
+        >
+          <span class="sr-only">npm manifest for </span>{{ source.version }}
+        </a>
+      </p>
+    </div>
     <div v-if="nodeNotice" class="mb-5 leading-relaxed wrap-anywhere">
       <h3 id="node-requirement-heading" class="inline text-base font-medium">{{ nodeNotice.heading }}</h3>
       <a

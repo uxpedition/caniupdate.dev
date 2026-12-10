@@ -58,7 +58,7 @@ Keep Node requirement ranges on one line when space allows; let them wrap natura
 
 [`SiteWordmark`](../../app/components/SiteWordmark.vue) is an app-owned Home link, not a generic UI primitive. The homepage uses its larger presentation; the site header uses the compact one beside the comparison form. The footer shares container policy, keeps Privacy/About/Issues links and uses the real configured release/build identity. It wraps and scrolls naturally rather than covering content on short screens.
 
-Keep homepage artwork decorative and outside the form's interaction layer. On narrow screens it follows the form. The native What gets compared? disclosure keeps the explanation compact without hiding compatibility limits from its expanded content.
+Keep homepage artwork decorative and outside the form's interaction layer. On narrow screens it follows the form. Below the form, featured comparisons and the always-visible **What gets compared?** section use matching monospace headings and body text sizes.
 
 The homepage dot texture repeats across the full page, including the header, gutters and footer. Keep it separate from the illustration's clipping and fade effects.
 

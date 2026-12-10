@@ -6,8 +6,9 @@ type ReviewedComparison = {
   readonly packageName: string;
   readonly from: string;
   readonly to: string;
-  readonly evidence: 'moduleFormat' | 'dependencies' | 'peers' | 'node' | 'types';
+  readonly evidence: 'moduleFormat' | 'dependencies' | 'peers' | 'node' | 'types' | 'exports';
   readonly rationale: string;
+  readonly highlightLabel?: string;
   readonly reviewedOn: string;
 };
 
@@ -173,6 +174,25 @@ export const REVIEWED_COMPARISONS: readonly ReviewedComparison[] = [
     rationale: 'Changes compiler and runtime dependencies across the Vue 2 to 3 migration.',
     reviewedOn: '2026-10-18',
   },
+  {
+    packageName: 'nuxt',
+    from: '4.6.2',
+    to: '4.7.1',
+    evidence: 'exports',
+    rationale:
+      'Nuxt 4.7.1 replaces the separate import and require conditions for nuxt/config with a default condition.',
+    highlightLabel: 'Nuxt',
+    reviewedOn: '2026-12-10',
+  },
+  {
+    packageName: 'vite',
+    from: '8.3.4',
+    to: '8.4.2',
+    evidence: 'peers',
+    rationale: 'Vite 8.4.2 widens its optional @vitejs/devtools peer range to include 0.8.x and 0.9.x.',
+    highlightLabel: 'Vite',
+    reviewedOn: '2026-12-10',
+  },
 ];
 
 type ReviewedEvidence = PackageDeclarationsResponse['comparison'][ReviewedComparison['evidence']];
@@ -184,19 +204,15 @@ const hasReviewedEvidence = Match.type<ReviewedEvidence>().pipe(
   Match.orElse((evidence) => evidence.changed),
 );
 
-const indexableOrFalse = Option.getOrElse(() => false);
-
-const reviewedDeclarationEvidence = Option.flatMap((resolved: PackageDeclarationsResponse) =>
-  Option.map(
-    EffectArray.findFirst(
-      REVIEWED_COMPARISONS,
-      ({ packageName, from, to }) =>
-        packageName === resolved.packageName && from === resolved.from.version && to === resolved.to.version,
-    ),
-    (entry) => hasReviewedEvidence(resolved.comparison[entry.evidence]),
-  ),
-);
+export const findSupportedReviewedComparison = (
+  resolved: PackageDeclarationsResponse,
+): Option.Option<ReviewedComparison> =>
+  EffectArray.findFirst(
+    REVIEWED_COMPARISONS,
+    ({ packageName, from, to }) =>
+      packageName === resolved.packageName && from === resolved.from.version && to === resolved.to.version,
+  ).pipe(Option.filter((entry) => hasReviewedEvidence(resolved.comparison[entry.evidence])));
 
 /** An allowlisted URL alone is insufficient: the rendered declaration tier must support its reviewed evidence. */
 export const isReviewedComparisonIndexable = (declarations: PackageDeclarationsResponse | undefined): boolean =>
-  Option.fromUndefinedOr(declarations).pipe(reviewedDeclarationEvidence, indexableOrFalse);
+  Option.fromUndefinedOr(declarations).pipe(Option.flatMap(findSupportedReviewedComparison), Option.isSome);
