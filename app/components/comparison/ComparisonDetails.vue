@@ -238,8 +238,6 @@ onBeforeUnmount(() => {
       :from-version="displayFromVersion"
       :to-version="displayToVersion"
       :description="description"
-      :publication-times="publicationTimes"
-      :publication-state="publicationState"
     />
     <UiAlert v-if="isDeclarationsError" color="error" role="alert" data-comparison-ready class="mt-8 sm:mt-12">
       <template #title="{ class: titleClass }">
@@ -314,6 +312,8 @@ onBeforeUnmount(() => {
         :measurements-unavailable="isMeasurementsUnavailable"
         :from-version="displayFromVersion"
         :to-version="displayToVersion"
+        :publication-times="publicationTimes"
+        :publication-state="publicationState"
         :changed-count="changedCount"
         :measurements-rate-limit-message="measurementsRateLimitMessage"
         @retry-measurements="retryMeasurements()"
@@ -326,14 +326,14 @@ onBeforeUnmount(() => {
           :id="item.anchor"
           :key="item.anchor"
           :title="item.row.label"
+          :description="
+            Str.Equivalence(item.row.sourceId, 'comparison.peers')
+              ? 'See which other packages and version ranges each release expects to work alongside.'
+              : 'See which packages each version lists as required or optional, and what changed in their version ranges.'
+          "
           :open="isExpanded(item.anchor)"
           @toggle="toggleRow(item.anchor)"
         >
-          <template #summary>
-            <template v-if="item.note">{{ item.note }}</template>
-            <template v-else-if="Str.Equivalence(item.from, item.to)">{{ item.to }}</template>
-            <template v-else>{{ item.from }} → {{ item.to }}</template>
-          </template>
           <div class="mb-6">
             <h4 class="text-base font-medium">
               {{
@@ -381,14 +381,10 @@ onBeforeUnmount(() => {
           v-if="advisoryRow"
           id="comparison-advisories"
           title="Security advisories"
+          description="See which known security advisories match each version and where the results are incomplete."
           :open="isExpanded('comparison-advisories')"
           @toggle="toggleRow('comparison-advisories')"
         >
-          <template #summary>
-            <UiLoadingMessage v-if="isMeasurementsPending" as="span" label="Checking advisories…" />
-            <template v-else-if="Str.Equivalence(advisoryRow.from, advisoryRow.to)">{{ advisoryRow.to }}</template>
-            <template v-else>{{ advisoryRow.from }} → {{ advisoryRow.to }}</template>
-          </template>
           <div class="mb-6">
             <h4 class="text-base font-medium">Advisory matches</h4>
             <p class="mt-2 text-sm text-muted-foreground">{{ advisoryRow.row.explanation }}</p>

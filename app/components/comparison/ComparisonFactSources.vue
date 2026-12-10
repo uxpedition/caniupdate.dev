@@ -19,7 +19,8 @@ const open = ref(false);
 <template>
   <ComparisonEvidenceSection
     id="comparison-fact-sources"
-    title="Fact sources & collection times"
+    title="Sources & collection times"
+    description="Open the source records and see when the data was collected, where dates are available."
     :open="open"
     @toggle="open = Bool.not(open)"
   >

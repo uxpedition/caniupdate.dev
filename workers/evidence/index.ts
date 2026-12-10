@@ -48,7 +48,7 @@ import {
   ResponseCapacityError,
 } from './admission';
 import { getCachedPackageMetadata } from './metadata';
-import { getCachedPublicationTimes, projectPublicationTimes } from './publicationTimes';
+import { getCachedPublicationTimes } from './publicationTimes';
 import { SqlEvidenceCache } from './store';
 
 // These globals belong to workerd; keep their types local instead of replacing Node's globals.
@@ -110,8 +110,8 @@ const archiveAdmission = new BoundedArchiveAdmission();
 
 const responseAdmission = new BoundedResponseAdmission();
 
-// Optional publication lookups must not consume collection capacity.
-const publicationAdmission = new BoundedResponseAdmission();
+// Two exact releases per comparison, with capacity separate from other evidence.
+const publicationAdmission = new BoundedResponseAdmission(4);
 
 // Coalesced callers share work, but their request bodies and eventual responses still occupy memory.
 const MAX_PENDING_EVIDENCE_REQUESTS = 16;
@@ -336,11 +336,9 @@ export class PackageEvidence extends DurableObject<EvidenceEnv> {
 
       if (cache === undefined) return jsonError('Evidence storage unavailable', 503);
 
-      const index = yield* Effect.tryPromise(() =>
-        getCachedPublicationTimes(cache, input.packageName, publicationAdmission),
-      );
+      const result = yield* getCachedPublicationTimes(cache, input, publicationAdmission);
 
-      return yield* Effect.try(() => Response.json(projectPublicationTimes(index, input)));
+      return yield* Effect.try(() => Response.json(result));
     });
   }
 

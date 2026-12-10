@@ -1,4 +1,4 @@
-import { DateTime, Option, Record, Schema, String } from 'effect';
+import { DateTime, Option, Schema } from 'effect';
 
 import { PackageNameSchema } from './package.defs';
 
@@ -15,25 +15,6 @@ export const PublicationTimestampSchema = Schema.String.check(
   Schema.makeFilter((value) => Option.exists(DateTime.make(value), (date) => DateTime.formatIso(date) === value)),
 );
 
-export const RegistryPublicationTimesSchema = Schema.Struct({
-  name: PackageNameSchema,
-  versions: Schema.Record(Schema.String, Schema.Unknown),
-  time: Schema.optionalKey(Schema.Record(Schema.String, Schema.Unknown)),
-});
-
-export const PackagePublicationTimesIndexSchema = Schema.Struct({
-  packageName: PackageNameSchema,
-  status: Schema.Literals(['available', 'partial', 'unavailable']),
-  publishedAtByVersion: Schema.Record(ExactReleaseSchema, PublicationTimestampSchema),
-}).check(
-  Schema.makeFilter(
-    (index) =>
-      String.Equivalence(index.status, 'unavailable') === Record.isEmptyReadonlyRecord(index.publishedAtByVersion),
-  ),
-);
-
-export type PackagePublicationTimesIndex = typeof PackagePublicationTimesIndexSchema.Type;
-
 export const PackagePublicationTimesRequestSchema = Schema.Struct({
   packageName: PackageNameSchema,
   from: RequestedReleaseSchema,
@@ -42,7 +23,7 @@ export const PackagePublicationTimesRequestSchema = Schema.Struct({
 
 export type PackagePublicationTimesRequest = typeof PackagePublicationTimesRequestSchema.Type;
 
-const PublicationSideSchema = Schema.Union([
+export const ReleasePublicationTimeSchema = Schema.Union([
   Schema.Struct({
     version: ExactReleaseSchema,
     status: Schema.Literal('available'),
@@ -53,8 +34,8 @@ const PublicationSideSchema = Schema.Union([
 
 export const PackagePublicationTimesResponseSchema = Schema.Struct({
   packageName: PackageNameSchema,
-  from: PublicationSideSchema,
-  to: PublicationSideSchema,
+  from: ReleasePublicationTimeSchema,
+  to: ReleasePublicationTimeSchema,
 });
 
 export type PackagePublicationTimesResponse = typeof PackagePublicationTimesResponseSchema.Type;

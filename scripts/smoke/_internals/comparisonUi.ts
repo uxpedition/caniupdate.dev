@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 
 import { Schema } from 'effect';
 import type { Miniflare } from 'miniflare';
-import type { Browser, BrowserType, Page } from 'playwright';
+import type { Browser, BrowserType, Locator, Page } from 'playwright';
 
 import { PackageDeclarationsResponseSchema } from '../../../shared/comparison/comparison.defs.ts';
 import { comparisonStatusRuntime } from './comparisonStatus.ts';
@@ -23,17 +23,65 @@ const verifyPartialAdvisory = async (page: Page) => {
   );
 };
 
+const verifyNodeRanges = async (page: Page, overview: Locator) => {
+  const nodeLink = overview.getByRole('link', { name: 'Node ranges', exact: true });
+  const requirement = overview.getByRole('heading', { name: /declares a Node\.js requirement$/ });
+
+  const finalLine = await requirement.evaluate(async (heading) => {
+    await document.fonts.ready;
+
+    const text = document.createRange();
+    text.selectNodeContents(heading);
+    const line = Array.from(text.getClientRects()).at(-1);
+
+    return line && { right: line.right, top: line.top, bottom: line.bottom };
+  });
+
+  const linkBox = await nodeLink.boundingBox();
+
+  assert.ok(finalLine && linkBox);
+  assert.ok(
+    linkBox.x >= finalLine.right && linkBox.y < finalLine.bottom && linkBox.y + linkBox.height > finalLine.top,
+    'the Node ranges link follows the last line of the requirement on mobile',
+  );
+  await nodeLink.press('Enter');
+  await page.waitForURL(/#comparison-node$/);
+  assert.equal(await page.locator('#comparison-node').isVisible(), true);
+};
+
 const verifyPartialFacts = async (page: Page) => {
-  const overview = page.getByRole('region', { name: 'At a glance' });
+  const overview = page.getByRole('region', { name: 'Before upgrading to typescript 7' });
   await overview.getByText(/To: 1 matched/i).waitFor();
   assert.match(await overview.innerText(), /incomplete coverage/i);
   const exportsRow = page.getByRole('row', { name: /^Exports / });
   assert.match(await exportsRow.innerText(), /Declared \(null\)/);
   assert.doesNotMatch(await exportsRow.locator('td').first().innerText(), /Not declared/);
-  const versions = page.getByRole('group', { name: 'Compared versions' });
-  await versions.locator('time').waitFor();
-  assert.match((await versions.textContent()) ?? '', /From version 6\.0\.3:\s*Released/);
-  assert.match((await versions.textContent()) ?? '', /To version 7\.0\.2:\s*Date unavailable/);
+  const dates = page.getByRole('row', { name: /^Release date/ });
+  const fromDate = dates.getByRole('cell').nth(0).locator('time');
+  await fromDate.waitFor();
+  assert.equal(await fromDate.innerText(), '2 Jan 2020');
+  assert.equal(await fromDate.getAttribute('datetime'), '2020-01-02T00:00:00.000Z');
+  assert.equal(await dates.getByRole('cell').nth(1).innerText(), 'N/A');
+  await verifyNodeRanges(page, overview);
+};
+
+const verifyPendingDates = async (page: Page, url: string) => {
+  const dates = Promise.withResolvers<void>();
+
+  await page.route('**/typescript/publication-times?*', async (route) => {
+    await dates.promise;
+    await route.continue();
+  });
+
+  try {
+    assert.equal((await page.goto(url))?.status(), 200);
+    const releaseRow = page.getByRole('row', { name: /^Release date/ });
+
+    await releaseRow.getByRole('status').waitFor({ state: 'attached' });
+    assert.deepEqual(await releaseRow.getByRole('cell').allInnerTexts(), ['Loading…', 'Loading…']);
+  } finally {
+    dates.resolve();
+  }
 };
 
 const verifyPartialEvidence = async (engine: BrowserType) => {
@@ -41,8 +89,9 @@ const verifyPartialEvidence = async (engine: BrowserType) => {
   const browser = await engine.launch({ headless: true });
 
   try {
-    const page = await browser.newPage();
-    assert.equal((await page.goto(`${(await runtime.ready).origin}/typescript/6.0.3...7.0.2`))?.status(), 200);
+    const page = await browser.newPage({ viewport: { width: 320, height: 900 } });
+
+    await verifyPendingDates(page, `${(await runtime.ready).origin}/typescript/6.0.3...7.0.2`);
     await verifyPartialFacts(page);
     await page.goto(`${(await runtime.ready).origin}/typescript/6.0.3...7.0.2#comparison-dependencies`);
     await page.locator('#comparison-dependencies button[aria-expanded="true"]').waitFor();
@@ -73,13 +122,25 @@ const verifyPendingCitation = async (engine: BrowserType) => {
   }
 };
 
-const verifyPopulatedFacts = async (page: Page) => {
-  await page.locator('#comparison-exports').waitFor();
-  const advisory = page.locator('#comparison-advisories');
-  assert.match(await advisory.innerText(), /1 matched/i, 'known From-side advisory stays nonzero');
-  assert.match(await advisory.innerText(), /0 matched/i, 'complete To-side zero stays distinct');
-  await page.locator('#comparison-dependencies').getByRole('button').first().click();
+const verifyPopulatedAdvisory = async (page: Page) => {
+  const advisory = page.getByRole('button', { name: 'Security advisories', exact: true });
+  assert.equal(await advisory.getAttribute('aria-expanded'), 'false');
+  assert.match(await advisory.innerText(), /which known security advisories match each version/i);
+  assert.doesNotMatch(await advisory.innerText(), /\d+ matched/i);
+  await advisory.press('Enter');
+  const advisoryDetails = page.locator('#details-comparison-advisories');
+  await advisoryDetails.getByText('1 matched', { exact: true }).waitFor();
+  assert.match(await advisoryDetails.innerText(), /0 matched/i, 'complete To-side zero stays distinct');
+};
+
+const verifyDependencyBreakdown = async (page: Page) => {
+  const dependencyDisclosure = page.getByRole('button', { name: 'Dependencies', exact: true });
+  assert.doesNotMatch(await dependencyDisclosure.innerText(), /declaration changes/i);
+  await dependencyDisclosure.click();
   const dependencies = page.locator('#details-comparison-dependencies');
+  assert.doesNotMatch(await dependencies.innerText(), /\d+ declaration changes/i, 'no duplicate overall count');
+  assert.match(await dependencies.innerText(), /2 dependencies updated/);
+  assert.match(await dependencies.innerText(), /1 added/);
   assert.equal(await dependencies.getByRole('rowheader', { name: /review-removed-package/ }).count(), 1);
   assert.equal(await dependencies.getByRole('rowheader', { name: /review-added-package/ }).count(), 1);
   assert.equal(await dependencies.getByRole('rowheader', { name: /review-optional-native-accelerator/ }).count(), 2);
@@ -135,7 +196,7 @@ const verifyUnsubmittedDraft = async (page: Page) => {
     'equal releases remain valid',
   );
   assert.equal(new URL(page.url()).pathname, '/typescript/6.0.3...7.0.2');
-  assert.match(await page.getByRole('heading', { level: 1 }).innerText(), /typescript/);
+  await page.getByRole('heading', { level: 1, name: 'typescript 6 vs 7: What changed from 6.0.3 to 7.0.2?' }).waitFor();
   assert.equal(
     await page.locator('#comparison-node').innerText(),
     displayedNode,
@@ -152,9 +213,28 @@ const verifyCachedPrefill = async (page: Page) => {
   await page.getByRole('button', { name: 'Compare versions', exact: true }).click();
   await page.waitForURL((url) => url.pathname === '/review-fixture/2.0.0...2.0.0');
   await verifyPrefilledForm(page, 'review-fixture', '2.0.0', '2.0.0');
+  await page.getByRole('heading', { level: 1, name: 'review-fixture 2.0.0: Same-version comparison' }).waitFor();
+  await page.waitForFunction(
+    () =>
+      document.title === 'review-fixture 2.0.0: Same-version comparison · Can I Update?' &&
+      document.querySelectorAll('meta[name="description"]').length === 1 &&
+      document
+        .querySelector('meta[name="description"]')
+        ?.getAttribute('content')
+        ?.startsWith('Compare review-fixture 2.0.0 and 2.0.0:'),
+  );
   await page.goBack();
   await page.waitForURL((url) => url.pathname === '/typescript/6.0.3...7.0.2');
   await verifyPrefilledForm(page, 'typescript', '6.0.3', '7.0.2');
+  await page.waitForFunction(
+    () =>
+      document.title === 'typescript 6 vs 7: What changed from 6.0.3 to 7.0.2? · Can I Update?' &&
+      document.querySelectorAll('meta[name="description"]').length === 1 &&
+      document
+        .querySelector('meta[name="description"]')
+        ?.getAttribute('content')
+        ?.startsWith('Compare typescript 6.0.3 and 7.0.2:'),
+  );
   await page.goForward();
   await page.waitForURL((url) => url.pathname === '/review-fixture/2.0.0...2.0.0');
   await verifyPrefilledForm(page, 'review-fixture', '2.0.0', '2.0.0');
@@ -300,7 +380,7 @@ const verifyLateCanonicalDraft = async (page: Page, origin: string) => {
   );
   assert.equal(await page.getByRole('combobox', { name: 'From version', exact: true }).isDisabled(), true);
   assert.match(
-    await page.getByRole('group', { name: 'Compared versions', exact: true }).innerText(),
+    await page.getByRole('heading', { level: 1 }).innerText(),
     /1\.0\.0[\s\S]*2\.0\.0/,
     'displayed facts follow the resolved route rather than the edited draft',
   );
@@ -311,7 +391,8 @@ const exercisePopulatedPage = async (page: Page, origin: string): Promise<string
   page.on('pageerror', (error) => errors.push(error.message));
   assert.equal((await page.goto(`${origin}/typescript/6.0.3...7.0.2#comparison-types`))?.status(), 200);
   await page.locator('#comparison-types').waitFor({ state: 'visible' });
-  await verifyPopulatedFacts(page);
+  await verifyPopulatedAdvisory(page);
+  await verifyDependencyBreakdown(page);
   await verifyPrefilledForm(page, 'typescript', '6.0.3', '7.0.2');
   await verifyCitationReveal(page);
   await verifyUnsubmittedDraft(page);

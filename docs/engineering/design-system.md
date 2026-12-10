@@ -54,7 +54,7 @@ Use semantic props before a style override. Repeated identical overrides usually
 
 [`UiContainer`](../../app/components/ui/UiContainer.vue) owns shared widths and gutters. `width="content"` is the default: at most 1040 px including 20 px side gutters, increasing to 40 px above 700 px. `width="wide"` gives the homepage and comparison navigation more room, up to 1280 px with responsive gutters. The comparison body uses the same 1280 px limit, with 32 px of top spacing on desktop. `as` defaults to `div`; use a semantic element when that container is the page's `main`. Attributes and `class` target the root, and the default slot supplies content.
 
-Keep Node requirement ranges on one line when space allows; let them wrap naturally on narrow screens rather than forcing a new line at each alternative. At a glance names Bundlephobia beside the gzip estimate label. Build completeness stays beside the measured values.
+Keep Node requirement ranges on one line when space allows; let them wrap naturally on narrow screens rather than forcing a new line at each alternative. The overview names Bundlephobia beside the gzip estimate label. Build completeness stays beside the measured values.
 
 [`SiteWordmark`](../../app/components/SiteWordmark.vue) is an app-owned Home link, not a generic UI primitive. The homepage uses its larger presentation; the site header uses the compact one beside the comparison form. The footer shares container policy, keeps Privacy/About/Issues links and uses the real configured release/build identity. It wraps and scrolls naturally rather than covering content on short screens.
 
@@ -159,7 +159,7 @@ Successful submission keeps the draft instead of clearing it. Displayed identity
 
 ### Comparison identity and release dates
 
-[`ComparisonIdentity`](../../app/components/comparison/ComparisonIdentity.vue) displays the route-owned package, resolved release pair and description. Keep one active page heading. Place each date below its own version; direction labels stay available to assistive technology without repeating them visually.
+[`ComparisonIdentity`](../../app/components/comparison/ComparisonIdentity.vue) displays the route-owned package, resolved release pair and description. Keep one active page heading that names the package and compared releases. Highlight the exact target release in the heading without repeating the pair below it. Show publication dates in the first Quick comparison row, under the corresponding From and To column headers. Keep loading distinct from “N/A” (not available).
 
 Dates use the exact release's npm publication timestamp, formatted in UTC inside a native `time` element. Collection times and registry bookkeeping dates are different facts. See [publication-time evidence](evidence.md) for the bounded source and cache contract.
 
@@ -202,13 +202,13 @@ Both components expose typed `ui.trigger` and `ui.content` parts. Native attribu
 
 ### Comparison reading and evidence
 
-Keep the order **At a glance → AI migration notes → Quick comparison → Evidence & details**. Overview metrics are not jump navigation. Exact package/source links remain in Fact sources & collection times. AI source excerpts have their own evidence index.
+Keep the order **Overview → AI migration notes → Quick comparison → Evidence & details**. The overview heading says “Before upgrading” or “Before downgrading” according to version precedence. Comparisons without a direction use “at a glance.” When the Node.js requirement changes, show a **Node ranges** jump link beside the target release’s Node.js requirement. Overview metrics are not jump navigation. Exact package and source links remain in Sources & collection times. AI source excerpts have their own evidence index.
 
 The quick comparison uses the existing comparison projections, with all declaration and measurement rows plus explicit deprecation notices. Labels are bold and uppercase. Rows have a minimum height, not a fixed clipping height. Highlight the whole changed value with padding; a difference is not a warning. Keep positive advisory matches amber in either release and leave zero or unknown counts neutral. Break Node `||` alternatives onto separate lines without dropping operators or ranges.
 
-Evidence & details is a vertical stack of full-width disclosures: Dependencies, Peer dependencies, Package surface, Installation, Security advisories, then Fact sources & collection times. Do not repeat the Quick comparison as an outer three-column evidence table.
+Evidence & details is a vertical stack of full-width disclosures: Dependencies, Peer dependencies, Imports, exports & types, Install scripts, Security advisories, then Sources & collection times. Do not repeat the Quick comparison as an outer three-column evidence table.
 
-[`ComparisonEvidenceSection`](../../app/components/comparison/ComparisonEvidenceSection.vue) gives each disclosure a left-aligned title and summary, a right-aligned plus control, and a quiet bottom border. Its heading button controls the body through `aria-expanded` and `aria-controls`. Keep paired version frames inside the expanded body. Version columns use From version and To version.
+[`ComparisonEvidenceSection`](../../app/components/comparison/ComparisonEvidenceSection.vue) gives each disclosure a left-aligned title and a short description of what readers will find inside, a right-aligned plus icon, and a quiet bottom border. The button uses the title as its accessible name and the explanatory text as its accessible description. Keep counts, coverage, and paired version frames in the expanded body without repeating a total when the breakdown already tells the story. Version columns use From version and To version.
 
 Keep nonexpanding facts and measurements in the Quick comparison. Their existing `comparison-*` targets belong to those rows. Expandable evidence keeps its own `comparison-*` and `details-comparison-*` targets, including nested JavaScript and type declarations. Never duplicate a target between the quick table and detailed evidence.
 

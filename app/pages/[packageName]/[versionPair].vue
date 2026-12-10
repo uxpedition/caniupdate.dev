@@ -7,12 +7,10 @@ import ComparisonDetails from '~/components/comparison/ComparisonDetails.vue';
 import ComparisonIdentity from '~/components/comparison/ComparisonIdentity.vue';
 import UiLoadingMessage from '~/components/ui/UiLoadingMessage.vue';
 import { openComparisonPage } from '~/composables/comparisonPageTelemetry';
-import {
-  comparisonPageTitle,
-  isComparisonPage,
-  validateComparisonRouteParams,
-} from '~/composables/comparisonRouteShell';
+import { isComparisonPage, validateComparisonRouteParams } from '~/composables/comparisonRouteShell';
 import { useComparisonRoute } from '~/composables/useComparisonRoute';
+
+import { comparisonDescription, comparisonPageTitle } from './comparisonPageCopy';
 
 definePageMeta({
   layout: 'site',
@@ -30,6 +28,7 @@ const { packageName, fromVersion, toVersion } = useComparisonRoute();
 
 useSeoMeta({
   title: computed(() => comparisonPageTitle(packageName.value, fromVersion.value, toVersion.value)),
+  description: computed(() => comparisonDescription(packageName.value, fromVersion.value, toVersion.value)),
 });
 
 // Vue owns client-only registration, path observation and the synchronous callback/error phase.

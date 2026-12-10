@@ -318,16 +318,16 @@ Redirect decisions compare the raw URL path with the resolved identity. Navigati
 and fragment.
 
 The independent publication-time observer is also created before the first await and is enabled only in
-the browser for declaration-resolved exact releases. Dates come from bounded npm publication evidence,
-not selection metadata or collection timestamps. Its failure never invalidates the comparison.
+the browser for declaration-resolved exact releases. Dates come from deps.dev's exact-version npm
+records, not selection metadata or collection timestamps. A date lookup never delays the comparison.
 See [publication dates](evidence.md#npm-publication-dates).
 
-The comparison reading order is At a glance, supplementary AI notes, Quick comparison, then Evidence &
+The comparison reading order is the overview, supplementary AI notes, Quick comparison, then Evidence &
 details. Existing evidence IDs and native links remain stable; citations open their required disclosures,
 including direct fragments and late-rendered targets. The [design standards](design-system.md) own tokens,
 component contracts, layout and interaction rules.
 
-Route selectors, validation and titles use synchronous Effect utilities. Vue keeps route reads lazy and owns
+Route selectors, validation, headings and descriptions use synchronous Effect utilities. The title and meta description name the package and exact pair without waiting for measurements or AI notes. Vue keeps route reads lazy and owns
 the client path watcher. Nuxt registers page metadata. Shell setup does not wait for comparison queries;
 server HTML is still buffered until the comparison body resolves.
 

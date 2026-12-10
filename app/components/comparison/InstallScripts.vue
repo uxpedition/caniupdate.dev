@@ -43,17 +43,11 @@ const actions = computed(() => installActions(versions.value));
 <template>
   <ComparisonEvidenceSection
     id="comparison-install-scripts"
-    title="Installation"
+    title="Install scripts"
+    description="See which commands may run during installation and what changed in the script files we could inspect."
     :open="open"
     @toggle="$emit('toggle')"
   >
-    <template #summary>
-      <template v-if="commandChanges.total">
-        {{ commandChanges.total }}
-        {{ Num.Equivalence(commandChanges.total, 1) ? 'command changed' : 'commands changed' }}
-      </template>
-      <template v-else>Declared commands unchanged</template>
-    </template>
     <p class="mb-4 text-sm text-muted-foreground">
       Code that may run during installation. Files are read, not executed. Findings are not a security assessment.
     </p>

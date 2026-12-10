@@ -1,9 +1,11 @@
 <script setup lang="ts">
+import { ArrowDown } from '@lucide/vue';
 import { Number as Num, Option, Predicate } from 'effect';
 import { computed } from 'vue';
 
 import type { PackageDeclarationsResponse, PackageMeasurementsResponse } from '#shared/comparison/comparison.defs';
 import UiLoadingMessage from '~/components/ui/UiLoadingMessage.vue';
+import { comparisonOverviewHeading } from '~/pages/[packageName]/comparisonPageCopy';
 import { sizeChange } from '~/pages/[packageName]/comparisonSummary';
 
 import {
@@ -12,6 +14,7 @@ import {
   securityOverview,
   type SummaryRow,
 } from './comparisonDetailPresentation';
+import { nodeRequirementNotice } from './nodeRequirementNotice';
 
 const props = defineProps<{
   declarations: PackageDeclarationsResponse;
@@ -20,6 +23,18 @@ const props = defineProps<{
   measurementsPending: boolean;
   measurementsUnavailable: boolean;
 }>();
+
+const heading = computed(() => {
+  const { packageName, from, to } = props.declarations;
+
+  return comparisonOverviewHeading(packageName, from.version, to.version);
+});
+
+const nodeNotice = computed(() => {
+  const { packageName, from, to, comparison } = props.declarations;
+
+  return nodeRequirementNotice(packageName, from.version, to.version, comparison.node);
+});
 
 const overview = computed(() => detailOverview(props.rows));
 
@@ -37,19 +52,17 @@ const positive = (count: number | null | undefined) => Option.exists(Option.from
 
 <template>
   <section data-comparison-ready aria-labelledby="overview-heading" class="mt-8">
-    <h2 id="overview-heading" class="mb-4 text-xl font-medium tracking-tight">At a glance</h2>
-    <div v-if="declarations.comparison.node.changed" class="mb-5 text-xs leading-relaxed wrap-anywhere">
-      <p class="font-medium">Node requirement changed</p>
-      <div class="mt-2 grid grid-cols-2 gap-4">
-        <div>
-          <span class="text-muted-foreground">From version</span>
-          <code class="mt-1 block font-mono text-change">{{ declarations.from.engines.node ?? 'Not declared' }}</code>
-        </div>
-        <div>
-          <span class="text-muted-foreground">To version</span>
-          <code class="mt-1 block font-mono text-change">{{ declarations.to.engines.node ?? 'Not declared' }}</code>
-        </div>
-      </div>
+    <h2 id="overview-heading" class="mb-4 text-xl font-medium tracking-tight wrap-anywhere">{{ heading }}</h2>
+    <div v-if="nodeNotice" class="mb-5 leading-relaxed wrap-anywhere">
+      <h3 id="node-requirement-heading" class="inline text-base font-medium">{{ nodeNotice.heading }}</h3>
+      <a
+        href="#comparison-node"
+        class="ms-3 inline-flex min-h-6 items-center gap-1 text-sm whitespace-nowrap text-primary underline underline-offset-4"
+      >
+        <ArrowDown aria-hidden="true" class="size-3.5" />
+        Node ranges
+      </a>
+      <p class="mt-1 text-sm text-muted-foreground">{{ nodeNotice.detail }}</p>
     </div>
     <div class="grid gap-px overflow-hidden rounded-lg border border-border bg-border md:grid-cols-3">
       <div class="min-w-0 bg-card p-4 sm:p-5">

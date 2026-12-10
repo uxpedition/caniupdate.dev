@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { Number as Num, Predicate } from 'effect';
+import { Number as Num } from 'effect';
 import { computed } from 'vue';
 
 import ComparisonEvidenceSection from '~/components/comparison/ComparisonEvidenceSection.vue';
@@ -36,16 +36,15 @@ const versions = computed(() => surfaceVersionsWithExternalTypes(props.surface, 
 </script>
 
 <template>
-  <ComparisonEvidenceSection id="comparison-exports" title="Package surface" :open="open" @toggle="$emit('toggle')">
-    <template #summary>
-      {{
-        Predicate.isNull(surface.to.exportCount)
-          ? 'Paths not listed in the target version'
-          : `${surface.to.exportCount} ${Num.Equivalence(surface.to.exportCount, 1) ? 'path' : 'paths'} listed in the target version`
-      }}
-    </template>
+  <ComparisonEvidenceSection
+    id="comparison-exports"
+    title="Imports, exports & types"
+    description="Explore import paths, ES module and CommonJS entry points, and TypeScript declarations."
+    :open="open"
+    @toggle="$emit('toggle')"
+  >
     <div class="mb-6">
-      <h4 class="text-base font-medium">Explore the package surface</h4>
+      <h4 class="text-base font-medium">Import paths by version</h4>
       <p class="mt-2 text-sm text-muted-foreground">Open a path to inspect loading examples, conditions, and types.</p>
     </div>
     <div class="mb-3 flex flex-wrap items-start gap-x-3 text-xs text-muted-foreground">

@@ -108,7 +108,9 @@ async function verifyDependencyNavigation(
   const target = await browser.newPage();
   await target.goto(`${origin}${await link.getAttribute('href')}`);
   await target.waitForURL((url) => decodeURIComponent(url.pathname) === '/@scope/child/1.2.3...2.1.0');
-  assert.equal(await target.locator('h1').textContent(), '@scope/child');
+  await target
+    .getByRole('heading', { level: 1, name: '@scope/child 1 vs 2: What changed from 1.2.3 to 2.1.0?' })
+    .waitFor();
   assert.equal(fixture.metadataCalls, 1);
   await target.close();
   await page.bringToFront();

@@ -14,19 +14,19 @@ After submission, the form stays filled in and moves into the site header. Editi
 
 ## Read the comparison at a glance
 
-Read the page in this order: **At a glance**, supplementary **AI migration notes**, **Quick comparison**, then **Evidence & details**. At a glance highlights three categories:
+Read the overview first, followed by supplementary **AI migration notes**, **Quick comparison**, and **Evidence & details**. The overview highlights three categories:
 
 - **Dependencies:** Changes to the required and optional dependencies listed by the package.
 - **Gzip estimate:** Changes to Bundlephobia's estimate of the compressed bundle size for the package on its own.
 - **Security:** Known security issues that OSV, an advisory database, matches to the selected versions.
 
-A separate notice shows changes to the package's stated Node requirements. If the minimum rises, people using older Node versions may need to upgrade. Not everyone will.
+When the stated Node.js requirement changes, the overview leads with what the target release requires and explains what the other release declared. Follow **Node ranges** beside the target release’s Node.js requirement to the published values in Quick comparison. If the minimum rises, people using older Node.js versions may need to upgrade. Not everyone will.
 
-The overview is a reading aid, not navigation. Quick comparison includes all compared categories. Expand the relevant rows under Evidence & details for declarations, lists, source excerpts and inspection coverage.
+Quick comparison shows facts for both releases. Expand the relevant rows under Evidence & details for declarations, lists, source excerpts and inspection coverage.
 
 The page header names the package and exact From and To releases. The overview adds factual values for each side, not an AI-generated summary. When measurements are missing, it says so rather than treating them as unchanged.
 
-Open **Fact sources & collection times** for links to each package version on npmx.dev, available Bundlephobia estimates, and matched advisory records. Package declarations are still collected from the npm registry. Collection times appear only when the evidence supplies them. An advisory's modification date is not the time we collected it.
+Open **Sources & collection times** for links to each package version on npmx.dev, available Bundlephobia estimates, and matched advisory records. Package declarations are still collected from the npm registry. Collection times appear only when the evidence supplies them. An advisory's modification date is not the time we collected it.
 
 The overview and its source links are included in the initial HTML. A cold comparison can contain declarations before measurements are available; it does not wait for AI notes to explain those declarations.
 
@@ -43,7 +43,7 @@ Sources can fail or return incomplete evidence. Collection limits can also leave
 
 A collection or retrieval date describes when evidence was fetched. A release date describes publication, not the latest check. Some evidence is cached, and upstream sources can lag or change. Reopening a comparison does not guarantee every source is current.
 
-Publication dates belong to the exact release shown above them. They load separately in the browser and can be unavailable when npm omits a timestamp or its response exceeds collection limits. This does not delay the comparison or replace a release date with a collection date. See the [publication-time source and limits](../engineering/evidence.md#npm-publication-dates).
+The **Release date** row in Quick comparison shows when each exact version was published. Dates load separately in the browser without delaying the comparison. If a date is unavailable, for example because deps.dev has not indexed a new release yet, the row shows **N/A** rather than a collection date. See the [publication-time source and limits](../engineering/evidence.md#npm-publication-dates).
 
 AI notes can be reused when the collected evidence matches. They are not a new independent check each time the page opens. See [evidence collection and cache rules](../engineering/evidence.md#cache-keys-coalescing-expiry-and-storage-failures) and [briefing identity](../engineering/briefing.md#evidence-identity-and-private-submission) for implementation details.
 
@@ -113,7 +113,7 @@ A release-note finding reports a relevant change described by the maintainer. Th
 
 An export or type declaration change means the published metadata changed. We do not fully analyze the package's API behavior or implementation.
 
-**Package surface** keeps exports, loading styles, and type declarations in one expandable row. When collapsed, it shows each version’s explicit path count and evidence badges: ESM for ES module files, CJS for CommonJS files, and TYPES for TypeScript declarations. These describe package-level evidence, not which syntax works for every path.
+Expand **Imports, exports & types** for exports, loading styles, and type declarations. Each version shows its declared path count and any evidence badges: ESM for ES module files, CJS for CommonJS files, and TYPES for TypeScript declarations. These badges describe evidence across the package, not which syntax works for every path.
 
 A tick marks the strongest metadata evidence: an explicit JavaScript file extension, a `.js` target with an explicit package format, or a declared type entry. A circled question mark marks weaker indications, such as legacy JavaScript conventions or compiler-version type mappings. No badge means no indication was found, not that support is ruled out. Metadata alone does not verify published files or runtime compatibility, and nested package rules may differ.
 

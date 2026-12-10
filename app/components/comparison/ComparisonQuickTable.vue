@@ -1,12 +1,14 @@
 <script setup lang="ts">
+import { LoaderCircle } from '@lucide/vue';
 import { HashSet, String as Str } from 'effect';
 
 import type { PackageDeclarationsResponse, PackageMeasurementsResponse } from '#shared/comparison/comparison.defs';
+import type { PackagePublicationTimesResponse } from '#shared/comparison/package/publicationTimes.defs';
 import RowHelp from '~/components/comparison/RowHelp.vue';
 import UiLoadingMessage from '~/components/ui/UiLoadingMessage.vue';
 import { MEASURING_VALUE } from '~/pages/[packageName]/comparisonView';
 
-import type { SummaryRow } from './comparisonDetailPresentation';
+import { publicationDateLabel, type SummaryRow } from './comparisonDetailPresentation';
 import { hasAdvisoryMatches } from './comparisonEvidencePresentation';
 
 defineProps<{
@@ -17,11 +19,15 @@ defineProps<{
   measurementsUnavailable: boolean;
   fromVersion: string;
   toVersion: string;
+  publicationTimes: PackagePublicationTimesResponse | undefined;
+  publicationState: 'idle' | 'loading' | 'ready' | 'unavailable';
   changedCount: number;
   measurementsRateLimitMessage: string | undefined;
 }>();
 
 const emit = defineEmits<{ retryMeasurements: [] }>();
+
+const publicationSides = ['from', 'to'] as const;
 
 const detailedAnchors = HashSet.make(
   'comparison-dependencies',
@@ -91,6 +97,35 @@ const detailedAnchors = HashSet.make(
         </tr>
       </thead>
       <tbody>
+        <tr class="h-18 border-b border-border">
+          <th scope="row" class="py-3 pr-1 align-middle text-left text-xs font-bold uppercase sm:pr-3 sm:text-[13px]">
+            Release date
+            <span v-if="publicationState === 'loading'" role="status" class="sr-only">Loading release dates…</span>
+          </th>
+          <td
+            v-for="side in publicationSides"
+            :key="side"
+            class="px-1 py-2 text-center align-middle font-mono text-xs wrap-anywhere sm:px-2 sm:text-sm"
+          >
+            <time
+              v-if="publicationState === 'ready' && publicationTimes?.[side].status === 'available'"
+              :datetime="publicationTimes[side].publishedAt"
+              >{{ publicationDateLabel(publicationTimes[side].publishedAt) }}</time
+            >
+            <span
+              v-else-if="publicationState === 'loading'"
+              class="inline-flex items-center gap-1 text-muted-foreground"
+            >
+              <LoaderCircle
+                aria-hidden="true"
+                class="size-3 shrink-0 motion-safe:animate-spin motion-reduce:animate-none"
+              />
+              Loading…
+            </span>
+            <span v-else-if="publicationState === 'idle'" class="text-muted-foreground">Pending</span>
+            <abbr v-else title="Not available" class="text-muted-foreground no-underline">N/A</abbr>
+          </td>
+        </tr>
         <tr
           v-for="item in rows"
           :id="HashSet.has(detailedAnchors, item.anchor) ? undefined : item.anchor"
