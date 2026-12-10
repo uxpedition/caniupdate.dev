@@ -1,6 +1,7 @@
 import { Effect } from 'effect';
 import type { Page, Request } from 'playwright';
 
+import { DEPLOYED_COMPARISON } from './comparisonFixture.ts';
 import type { SmokeConfig } from './config.ts';
 import type { PlaywrightFailureDetail } from './errors.ts';
 
@@ -220,7 +221,7 @@ export function captureSearchDiagnostics(page: Page, config: SmokeConfig): Searc
 
     diagnostics.requests++;
 
-    if (url.searchParams.get('text') === 'is-number') diagnostics.matchingRequests++;
+    if (url.searchParams.get('text') === DEPLOYED_COMPARISON.packageName) diagnostics.matchingRequests++;
   });
   page.on('response', (response) => {
     const url = new URL(response.url());
@@ -229,7 +230,7 @@ export function captureSearchDiagnostics(page: Page, config: SmokeConfig): Searc
 
     diagnostics.responses++;
 
-    if (url.searchParams.get('text') === 'is-number') diagnostics.matchingResponses++;
+    if (url.searchParams.get('text') === DEPLOYED_COMPARISON.packageName) diagnostics.matchingResponses++;
     diagnostics.lastStatus = response.status();
   });
   page.on('requestfailed', (request) => {
@@ -241,7 +242,11 @@ export function captureSearchDiagnostics(page: Page, config: SmokeConfig): Searc
 
 export const captureSearchInput = (page: Page, diagnostics: SearchDiagnostics | undefined) =>
   Effect.tryPromise({
-    try: () => page.evaluate(() => document.querySelector<HTMLInputElement>('#package-search')?.value === 'is-number'),
+    try: () =>
+      page.evaluate(
+        (packageName) => document.querySelector<HTMLInputElement>('#package-search')?.value === packageName,
+        DEPLOYED_COMPARISON.packageName,
+      ),
     catch: () => undefined,
   }).pipe(
     Effect.timeout('1 second'),

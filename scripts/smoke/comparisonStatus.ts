@@ -9,6 +9,7 @@ import { verifyComparisonMotion } from './_internals/comparisonMotion.ts';
 import { comparisonStatusRuntime } from './_internals/comparisonStatus.ts';
 import { verifyComparisonUi } from './_internals/comparisonUi.ts';
 import { verifyDependencyLinks, verifyDependencyResolution } from './_internals/dependencyResolution.ts';
+import { verifyDeployedComparisonContract } from './_internals/deployedComparisonContract.ts';
 import { verifyBrowseNavigation, verifyDiscovery } from './_internals/discovery.ts';
 import {
   verifyMeasurementHydration,
@@ -103,6 +104,8 @@ try {
         `${pair}: SSR overview heading`,
       );
     }
+
+    await verifyDeployedComparisonContract(runtime, origin);
 
     const reviewed = await runtime.dispatchFetch(`${origin}/typescript/6.0.3...7.0.2`);
     assert.equal(reviewed.status, 200);

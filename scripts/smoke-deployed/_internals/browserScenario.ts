@@ -11,6 +11,7 @@ import { parseBuildIdentity } from '../../../shared/site/buildIdentity.ts';
 import { installScopedBrowserAccess, playwrightCall } from './browserAccess.ts';
 import { captureBrowserErrors, type BrowserDiagnostics, type SearchDiagnostics } from './browserDiagnostics.ts';
 import { searchPackage } from './browserSearch.ts';
+import { DEPLOYED_COMPARISON } from './comparisonFixture.ts';
 import type { SmokeConfig } from './config.ts';
 import { decodePackageDeclarationsResponse, decodePackageMeasurementsResponse } from './contracts.ts';
 import { SmokeFailure } from './errors.ts';
@@ -19,9 +20,9 @@ const FIXTURE_BULLET = 'Smoke fixture: inspect the package changes before updati
 
 const smokeBriefingSubmission = decodeBriefingSubmission({
   status: 'available',
-  packageName: 'is-number',
-  from: '6.0.0',
-  to: '7.0.0',
+  packageName: DEPLOYED_COMPARISON.packageName,
+  from: DEPLOYED_COMPARISON.from,
+  to: DEPLOYED_COMPARISON.to,
   briefing: {
     status: 'available',
     model: 'smoke-fixture',
@@ -127,7 +128,7 @@ const comparisonResponse = (
 
         return (
           url.origin === config.frontendOrigin.origin &&
-          url.pathname === `/api/package/is-number/compare${suffix}` &&
+          url.pathname === `/api/package/${DEPLOYED_COMPARISON.packageName}/compare${suffix}` &&
           response.request().method() === 'GET'
         );
       },
@@ -143,11 +144,11 @@ const verifyDeclarations = (response: BrowserResponse): Effect.Effect<void, Smok
 
     if (
       response.status() !== 200 ||
-      value.packageName !== 'is-number' ||
-      value.from.name !== 'is-number' ||
-      value.to.name !== 'is-number' ||
-      value.from.version !== '6.0.0' ||
-      value.to.version !== '7.0.0'
+      value.packageName !== DEPLOYED_COMPARISON.packageName ||
+      value.from.name !== DEPLOYED_COMPARISON.packageName ||
+      value.to.name !== DEPLOYED_COMPARISON.packageName ||
+      value.from.version !== DEPLOYED_COMPARISON.from ||
+      value.to.version !== DEPLOYED_COMPARISON.to
     ) {
       return yield* Effect.fail(new SmokeFailure('declarations-response'));
     }
@@ -161,11 +162,11 @@ const verifyMeasurements = (response: BrowserResponse): Effect.Effect<void, Smok
 
     if (
       response.status() !== 200 ||
-      value.packageName !== 'is-number' ||
-      value.from.name !== 'is-number' ||
-      value.to.name !== 'is-number' ||
-      value.from.version !== '6.0.0' ||
-      value.to.version !== '7.0.0'
+      value.packageName !== DEPLOYED_COMPARISON.packageName ||
+      value.from.name !== DEPLOYED_COMPARISON.packageName ||
+      value.to.name !== DEPLOYED_COMPARISON.packageName ||
+      value.from.version !== DEPLOYED_COMPARISON.from ||
+      value.to.version !== DEPLOYED_COMPARISON.to
     ) {
       return yield* Effect.fail(new SmokeFailure('measurements-response'));
     }
@@ -206,7 +207,8 @@ const interceptBriefingSubmissions = (
   playwrightCall('browser-interaction', () =>
     page.route(
       (url) =>
-        url.origin === config.frontendOrigin.origin && url.pathname === '/api/package/is-number/compare/briefing',
+        url.origin === config.frontendOrigin.origin &&
+        url.pathname === `/api/package/${DEPLOYED_COMPARISON.packageName}/compare/briefing`,
       (route) =>
         Effect.runPromise(
           handleBriefingSubmission(route, outcome).pipe(
@@ -229,7 +231,7 @@ const verifyBriefingResponse = (page: Page, config: SmokeConfig) =>
         return (
           candidate.request().method() === 'POST' &&
           url.origin === config.frontendOrigin.origin &&
-          url.pathname === '/api/package/is-number/compare/briefing'
+          url.pathname === `/api/package/${DEPLOYED_COMPARISON.packageName}/compare/briefing`
         );
       }),
     );
@@ -244,9 +246,9 @@ const verifyBriefingResponse = (page: Page, config: SmokeConfig) =>
     if (
       response.status() !== 200 ||
       submission.status !== 'available' ||
-      submission.packageName !== 'is-number' ||
-      submission.from !== '6.0.0' ||
-      submission.to !== '7.0.0'
+      submission.packageName !== DEPLOYED_COMPARISON.packageName ||
+      submission.from !== DEPLOYED_COMPARISON.from ||
+      submission.to !== DEPLOYED_COMPARISON.to
     ) {
       return yield* Effect.fail(new SmokeFailure('briefing-submission'));
     }
@@ -296,12 +298,15 @@ const verifyBriefingRender = (page: Page, fixtureBullet?: string): Effect.Effect
 const compare = (page: Page, config: SmokeConfig, outcome: BrowserOutcome): Effect.Effect<void, SmokeFailure> =>
   Effect.gen(function* () {
     yield* atStep('package-search', searchPackage(page, config, outcome));
-    yield* atStep('select-from-version', selectVersion(page, 'From version', '6.0.0'));
-    yield* atStep('select-to-version', selectVersion(page, 'To version', '7.0.0'));
+    yield* atStep('select-from-version', selectVersion(page, 'From version', DEPLOYED_COMPARISON.from));
+    yield* atStep('select-to-version', selectVersion(page, 'To version', DEPLOYED_COMPARISON.to));
 
     const declarations = comparisonResponse(page, config, '').pipe(Effect.flatMap(verifyDeclarations));
     const measurements = comparisonResponse(page, config, '/measurements').pipe(Effect.flatMap(verifyMeasurements));
-    const navigation = playwrightCall('browser-interaction', () => page.waitForURL('**/is-number/6.0.0...7.0.0'));
+
+    const navigation = playwrightCall('browser-interaction', () =>
+      page.waitForURL(`**/${DEPLOYED_COMPARISON.packageName}/${DEPLOYED_COMPARISON.from}...${DEPLOYED_COMPARISON.to}`),
+    );
 
     const responseAndNavigation = Effect.all(
       [declarations, measurements, navigation, verifyBriefingResponse(page, config)],
@@ -320,8 +325,36 @@ const compare = (page: Page, config: SmokeConfig, outcome: BrowserOutcome): Effe
 
 const waitForComparisonRender = (page: Page): Effect.Effect<void, SmokeFailure> =>
   Effect.gen(function* () {
-    yield* playwrightCall('browser-interaction', () =>
-      page.getByRole('heading', { name: 'At a glance', exact: true }).waitFor({ state: 'visible' }),
+    yield* atStep(
+      'comparison-heading',
+      playwrightCall('browser-interaction', () =>
+        page.getByRole('heading', { name: DEPLOYED_COMPARISON.heading, exact: true }).waitFor({ state: 'visible' }),
+      ),
+    );
+    yield* atStep(
+      'comparison-overview',
+      playwrightCall('browser-interaction', () =>
+        page
+          .getByRole('heading', { name: DEPLOYED_COMPARISON.overviewHeading, exact: true })
+          .waitFor({ state: 'visible' }),
+      ),
+    );
+    yield* atStep(
+      'comparison-metadata',
+      playwrightCall('browser-interaction', () =>
+        page.waitForFunction(
+          ({ heading, description }) => {
+            const descriptions = document.querySelectorAll('meta[name="description"]');
+
+            return (
+              document.title === `${heading} · Can I Update?` &&
+              descriptions.length === 1 &&
+              descriptions[0]?.getAttribute('content') === description
+            );
+          },
+          { heading: DEPLOYED_COMPARISON.heading, description: DEPLOYED_COMPARISON.description },
+        ),
+      ),
     );
     yield* waitForOpaqueSurface(page, '.comparison-shell');
   });
